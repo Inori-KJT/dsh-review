@@ -1,0 +1,73 @@
+import type { Finding, PublishMode } from '../core/model.ts'
+import type { ForgePort } from '../core/ports.ts'
+import { GitCodeForge, type GitCodeOptions } from './gitcode-forge.ts'
+
+export class WriteNotAllowed extends Error {
+  constructor(repo: string, reason: string) {
+    super(`拒绝写入 ${JSON.stringify(repo)}：${reason}`)
+    this.name = 'WriteNotAllowed'
+  }
+}
+
+export class GuardedForge implements ForgePort {
+  readonly #forge: ForgePort
+  readonly #writableRepos: ReadonlySet<string>
+  readonly #mode: PublishMode
+
+  constructor(forge: ForgePort, writableRepos: Iterable<string> = [], mode: PublishMode = 'record') {
+    this.#forge = forge
+    this.#writableRepos = new Set(writableRepos)
+    this.#mode = mode
+  }
+
+  static gitCode(options: GitCodeOptions, writableRepos?: readonly string[]): GuardedForge {
+    return new GuardedForge(new GitCodeForge(options), writableRepos)
+  }
+
+  /** 每次运行单独绑定模式，避免并发运行共享可变的发布权限。 */
+  forRun(mode: PublishMode): ForgePort {
+    return new GuardedForge(this.#forge, this.#writableRepos, mode)
+  }
+
+  listPulls(query: Parameters<ForgePort['listPulls']>[0]) {
+    return this.#forge.listPulls(query)
+  }
+
+  getPull(repo: string, pr: number) {
+    return this.#forge.getPull(repo, pr)
+  }
+
+  listComments(repo: string, pr: number, since?: string) {
+    return this.#forge.listComments(repo, pr, since)
+  }
+
+  readMergeable(repo: string, pr: number) {
+    return this.#forge.readMergeable(repo, pr)
+  }
+
+  listReplies(repo: string, pr: number, since?: string) {
+    return this.#forge.listReplies(repo, pr, since)
+  }
+
+  async postInline(repo: string, pr: number, finding: Finding): Promise<void> {
+    this.#assertWritable(repo)
+    await this.#forge.postInline(repo, pr, finding)
+  }
+
+  async postSummary(repo: string, pr: number, body: string): Promise<void> {
+    this.#assertWritable(repo)
+    await this.#forge.postSummary(repo, pr, body)
+  }
+
+  async setStatus(repo: string, sha: string, state: Parameters<ForgePort['setStatus']>[2], description: string): Promise<void> {
+    this.#assertWritable(repo)
+    await this.#forge.setStatus(repo, sha, state, description)
+  }
+
+  #assertWritable(repo: string): void {
+    if (!this.#writableRepos.has(repo)) throw new WriteNotAllowed(repo, '仓库不在可写白名单中')
+    if (this.#mode !== 'comment' && this.#mode !== 'block') {
+      throw new WriteNotAllowed(repo, `发布模式 ${JSON.stringify(this.#mode)} 未授权写入`)
+    }
+  }
+}

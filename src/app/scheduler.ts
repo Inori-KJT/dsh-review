@@ -10,7 +10,7 @@
  * 已提交的结果保留，运行记 cancelled。这样取消本身也是可审计的。
  */
 import type { Depth, Finding, PublishMode, ReviewKind, Run, RunStatus, StageId, Vote } from '../core/model.ts'
-import type { PriorFindingState, StorePort } from '../core/ports.ts'
+import type { ForgePort, PriorFindingState, StorePort } from '../core/ports.ts'
 import { newRun, runPipeline, type PipelineState, type RunDeps, type StageTable } from '../core/run.ts'
 import { invariantCircuitBreaker, invariantOneRunPerHead } from '../core/invariants.ts'
 
@@ -39,6 +39,7 @@ export interface SubmitResult {
 export interface SchedulerOptions {
   store: StorePort
   deps: Omit<RunDeps, 'signal'>
+  forgeForRun?: (mode: PublishMode) => ForgePort
   table: StageTable
   maxConcurrent?: number
   now?: () => number
@@ -52,6 +53,7 @@ interface Controller {
 export class Scheduler {
   private readonly store: StorePort
   private readonly deps: Omit<RunDeps, 'signal'>
+  private readonly forgeForRun?: SchedulerOptions['forgeForRun']
   private readonly table: StageTable
   private readonly maxConcurrent: number
   private readonly now: () => number
@@ -64,6 +66,7 @@ export class Scheduler {
   constructor(options: SchedulerOptions) {
     this.store = options.store
     this.deps = options.deps
+    this.forgeForRun = options.forgeForRun
     this.table = options.table
     this.maxConcurrent = options.maxConcurrent ?? 4
     this.now = options.now ?? (() => Date.now())
@@ -225,7 +228,8 @@ export class Scheduler {
         attempts.set(exec.stage, Math.max(attempts.get(exec.stage) ?? 0, exec.attempt))
       }
       let previousUsed = { sessions: 0, turns: 0, elapsedMs: 0 }
-      const result = await runPipeline(state, { ...this.deps, signal: controller }, this.table, {
+      const forge = this.forgeForRun?.(run.mode) ?? this.deps.forge
+      const result = await runPipeline(state, { ...this.deps, forge, signal: controller }, this.table, {
         from: from ?? run.cursor,
         afterStage: async (stage, current) => {
           await this.persist(current)

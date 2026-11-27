@@ -10,7 +10,7 @@
  * 它只调同一套 core 与 adapters，不复制逻辑；面板将来调的 HTTP 接口也一样。
  */
 import { GitCli } from '../adapters/git-cli.ts'
-import { GitCodeForge } from '../adapters/gitcode-forge.ts'
+import { GuardedForge } from '../adapters/guarded-forge.ts'
 import { SqliteStore } from '../adapters/sqlite-store.ts'
 import { DshAgentRunner } from '../adapters/dsh-agent-runner.ts'
 import { stageTable } from '../stages/index.ts'
@@ -22,7 +22,7 @@ import type { ForgePort } from '../core/ports.ts'
 export interface CliDeps {
   store: SqliteStore
   scheduler: Scheduler
-  forge: GitCodeForge
+  forge: ForgePort
   vcs: GitCli
   runner: DshAgentRunner
   close: () => Promise<void>
@@ -34,6 +34,7 @@ export function buildDeps(input: {
   sessionHost: ConstructorParameters<typeof DshAgentRunner>[0]
   gitcodeToken?: string
   repoPaths: Record<string, string>
+  writableRepos?: readonly string[]
   maxConcurrent?: number
   /**
    * 可替换的平台客户端。评测跑本地仓库时用不到平台，因此允许传一个空实现，
@@ -45,7 +46,10 @@ export function buildDeps(input: {
 }): CliDeps {
   const store = new SqliteStore(input.statePath)
   const vcs = new GitCli({ token: input.gitcodeToken })
-  const forge = input.forge ?? new GitCodeForge({ token: input.gitcodeToken })
+  const writableRepos = input.writableRepos ?? []
+  const forge = input.forge
+    ? new GuardedForge(input.forge, writableRepos)
+    : GuardedForge.gitCode({ token: input.gitcodeToken }, writableRepos)
   const runner = new DshAgentRunner(input.sessionHost, {
     finderPreset: 'dsh-review-finder',
     verifierPreset: 'dsh-review-verifier',
@@ -55,10 +59,11 @@ export function buildDeps(input: {
   const scheduler = new Scheduler({
     store,
     deps: { vcs, forge, agents: runner },
+    forgeForRun: mode => forge.forRun(mode),
     table: stageTable,
     maxConcurrent: input.maxConcurrent ?? 4,
   })
-  return { store, scheduler, forge: forge as GitCodeForge, vcs, runner, close: () => store.close() }
+  return { store, scheduler, forge, vcs, runner, close: () => store.close() }
 }
 
 export interface RunArgs {

@@ -15,7 +15,7 @@ export interface ForgePort {
   listPulls(query: { repo: string; state: 'open' | 'all'; updatedSince?: string }): Promise<PullSummary[]>
   getPull(repo: string, pr: number): Promise<PullDetail | undefined>
   listComments(repo: string, pr: number, since?: string): Promise<CommentSummary[]>
-  /** 以下三个在 publish.mode 为 record 时必须抛 NotEnabled。 */
+  /** 以下三个只允许在可写仓库和允许发布的运行中调用。 */
   postInline(repo: string, pr: number, finding: Finding): Promise<void>
   postSummary(repo: string, pr: number, body: string): Promise<void>
   setStatus(repo: string, sha: string, state: 'pending' | 'success' | 'failed', description: string): Promise<void>

@@ -24,6 +24,8 @@ export interface ReviewConfig {
   port?: number
   /** 仓库 → 本地克隆路径。轮询与 worktree 都用它。 */
   repos: Record<string, string>
+  /** 允许发布的仓库，缺省为空。 */
+  writableRepos?: string[]
   /** 只监听这些仓库；缺省为 repos 的全部键。 */
   targets?: string[]
   /** 轮询间隔，秒。 */
@@ -63,6 +65,10 @@ export async function apply(ctx: {
   }
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as ReviewConfig
   if (!config.stateDir) throw new Error('dsh-review 配置缺少 stateDir')
+  if (config.writableRepos !== undefined &&
+      (!Array.isArray(config.writableRepos) || config.writableRepos.some(repo => typeof repo !== 'string'))) {
+    throw new Error('dsh-review 配置 writableRepos 必须是字符串数组')
+  }
   probe('config loaded: ' + Object.keys(config).join(','))
 
   // 回合数只有宿主数得出来，所以在这里挂监听并交给适配器。
@@ -87,6 +93,7 @@ export async function apply(ctx: {
     statePath: config.stateDir + '/dsh-review.sqlite',
     sessionHost: { sessionController: ctx.sessionController, workspaceRegistry: ctx.workspaceRegistry },
     repoPaths: config.repos,
+    writableRepos: config.writableRepos,
     maxConcurrent: 2,
     turnCounter: sessionId => turnCounts.get(sessionId) ?? 0,
   })
