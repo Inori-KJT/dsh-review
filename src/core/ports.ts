@@ -64,13 +64,15 @@ export interface VcsPort {
 export interface DiffSummary {
   changedFiles: string[]
   changedLines: number
-  hunks: Array<{ path: string; oldStart: number; newStart: number; lines: number }>
+  hunks: Array<{ path: string; oldStart: number; oldLines?: number; newStart: number; lines: number }>
 }
 
 export interface BlameLine {
   line: number
   sha: string
   author: string
+  originLine?: number
+  originPath?: string
 }
 
 /** 一次 agent 调用的请求与结果。 */

@@ -29,6 +29,10 @@ export interface EvalCase {
   evidence: string
   /** 需要人工确认的一句话。 */
   needsConfirmation: string
+  label?: 'candidate' | 'confirmed' | 'rejected'
+  confirmedBy?: string
+  confirmation?: string
+  fixes?: string[]
 }
 
 /** 一条 git 提交的精简视图，挖掘脚本与测试都用它。 */
@@ -173,7 +177,7 @@ function dedupe(cases: EvalCase[]): EvalCase[] {
 /** 命中判定：同文件且相距十行以内。 */
 export const HIT_WINDOW = 10
 
-export function isHit(finding: Finding, hints: readonly { path: string; line?: number }[]): boolean {
+export function isHit(finding: Pick<Finding, 'defectLocation'>, hints: readonly { path: string; line?: number }[]): boolean {
   for (const hint of hints) {
     if (finding.defectLocation.path !== hint.path) continue
     if (hint.line === undefined) return true

@@ -82,8 +82,9 @@ export class GitCli implements VcsPort {
       if (hunk && current) {
         const newStart = Number(hunk[3])
         const lines = Number(hunk[4] ?? 1)
-        hunks.push({ path: current, oldStart: Number(hunk[1]), newStart, lines })
-        changedLines += Math.max(lines, Number(hunk[2] ?? 1))
+        const oldLines = Number(hunk[2] ?? 1)
+        hunks.push({ path: current, oldStart: Number(hunk[1]), oldLines, newStart, lines })
+        changedLines += Math.max(lines, oldLines)
       }
     }
     return { changedFiles, changedLines, hunks }
@@ -102,20 +103,29 @@ export class GitCli implements VcsPort {
   }
 
   async blame(repoPath: string, sha: string, path: string): Promise<BlameLine[]> {
-    const raw = this.git(repoPath, ['blame', '--line-porcelain', sha, '--', path], true)
+    const raw = this.git(repoPath, ['-c', 'core.quotePath=false', 'blame', '--line-porcelain', sha, '--', path], true)
     if (!raw) return []
     const lines: BlameLine[] = []
-    let currentSha = ''
-    let currentAuthor = ''
+    let current: BlameLine | undefined
     for (const line of raw.split('\n')) {
-      if (/^[0-9a-f]{40} /.test(line)) {
-        currentSha = line.split(' ')[0]
+      const header = /^([a-f0-9]{40}|[a-f0-9]{64}) (\d+) (\d+)(?: \d+)?$/.exec(line)
+      if (header) {
+        current = { sha: header[1], originLine: Number(header[2]), line: Number(header[3]), author: '' }
         continue
       }
-      if (line.startsWith('author ')) { currentAuthor = line.slice(7); continue }
-      const tab = /^\t(.*)$/.exec(line)
-      if (tab) {
-        lines.push({ line: lines.length + 1, sha: currentSha, author: currentAuthor })
+      if (!current) continue
+      if (line.startsWith('author ')) current.author = line.slice(7)
+      if (line.startsWith('filename ')) {
+        const filename = line.slice(9)
+        if (filename.startsWith('"')) {
+          try { current.originPath = JSON.parse(filename) as string } catch {}
+        } else {
+          current.originPath = filename
+        }
+      }
+      if (line.startsWith('\t')) {
+        lines.push(current)
+        current = undefined
       }
     }
     return lines

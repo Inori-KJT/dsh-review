@@ -11,6 +11,7 @@
     "./t5": "./spike/t5/index.js",
     "./t6": "./spike/t6/index.js",
     "./t8": "./spike/t8/index.js",
+    "./s3": "./spike/s3/index.js",
     "./plugin": "./index.mjs",
     "./package.json": "./package.json"
   },
