@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 
 import { FakeAgentRunner, FakeForge, sampleFinding } from '../src/adapters/fakes.ts'
 import { GitCli } from '../src/adapters/git-cli.ts'
@@ -120,6 +122,9 @@ test('通过真实 HTTP 和 Git 回放验证新提交不会借用旧绿灯', asy
     const server = await startServer({ store, scheduler, forge, gate, repoPathFor: () => repoPath, port: 0 })
     try {
       const endpoint = new URL('/review/api/gate', server.url)
+      const client = fileURLToPath(new URL('../scripts/check-review-gate.mjs', import.meta.url))
+      const checkWithClient = () => promisify(execFile)(process.execPath,
+        [client, endpoint.origin, repo, '1', baseSha, goodSha], { env: { ...process.env, DSH_REVIEW_GATE_TOKEN: token } })
       const reevaluate = async (headSha: string) => {
         const { runId } = await scheduler.submit({ repo, pr: 1, baseSha, headSha, repoPath, depth: 'standard' })
         await scheduler.start(runId)
@@ -141,11 +146,13 @@ test('通过真实 HTTP 和 Git 回放验证新提交不会借用旧绿灯', asy
       const changedCriteria = await check(goodSha)
       assert.deepEqual(changedCriteria, { http: 200, body: { repo, pr: 1, base: baseSha, head: goodSha,
         conclusion: 'needs_human', reason: 'requirements_changed', allowed: false } })
+      await assert.rejects(checkWithClient(), { code: 1, stderr: /requirements_changed/ })
       const manual = await scheduler.submit({ repo, pr: 1, baseSha, headSha: goodSha, repoPath,
         depth: 'standard', trigger: 'manual', rerun: true })
       await scheduler.start(manual.runId)
       const passed = await check(goodSha)
       assert.deepEqual(passed, { http: 200, body: { repo, pr: 1, base: baseSha, head: goodSha, conclusion: 'pass', allowed: true } })
+      assert.match((await checkWithClient()).stdout, /当前版本评审通过/)
       const saved = await store.loadProgress(manual.runId)
       assert.ok(saved)
       const legacy = JSON.parse(saved)

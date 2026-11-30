@@ -6,6 +6,7 @@
 
 - `GET /review/api/gate` 要求调用方指定仓库、PR 编号、目标提交和源提交，并使用独立的 Bearer 凭据。查询前后核对代码与 PR 标题和描述，按内部审查记录得出结果。资格不足时给出 `requirements_missing`、`requirements_changed` 或 `requirements_unreviewed`。
 - `src/index.ts` 用已配置的 `gateRepos` 加上环境变量 `DSH_REVIEW_GATE_TOKEN` 显式启用查询。面板仍监听本机。门禁接口响应带 `Cache-Control: no-store`。启用查询不会自动启用远端门禁或评论发布。
+- `scripts/check-review-gate.mjs` 供受控 CI 和合并人实时核对。只有服务明确放行对应仓库、PR、目标提交和源提交时，脚本才退出 `0`。错误、过期、缺少凭据和重定向一律退出非零。
 - GitCode 和 GitHub 使用各自的摘要、行内评论与状态 API，提供平台能力声明。GitCode 记录为可接流水线，自定义命名状态能否独立设为必需项仍待实测。GitHub 支持配置必需状态和限定来源。两种平台的正式门禁都要验证是否能强制消费可信的当前结论。[GitCode 评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/) · [GitHub 评论 API](https://docs.github.com/en/rest/pulls/comments) · [GitHub 必需检查规则](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
 - 只有同时位于 `writableRepos` 和 `commentRepos` 的仓库才发布评论。摘要标明审查的代码版本，扣下项仅公布数量。用评审账号与运行标记核对评论，已能在本地复现写入响应丢失后继续发布。当前发布模式为只记录或发评论。`block` 的平台联动待验收。
 - 验收条件暂时由 PR 中的 `## 验收条件` 或 `## Acceptance Criteria` 提供。代码评审照常跑。验收依据变化后，在同一代码版本上可由人重审。有新提交且验收依据变化时，重新核对完整改动。
@@ -14,8 +15,8 @@
 
 | 命令 | 结果 |
 | --- | --- |
-| `npm test` | 207 项通过，0 项失败 |
-| `node --test --test-reporter=spec tests/s5-forge.test.ts tests/s5-gate.test.ts` | 10 项通过，0 项失败 |
+| `npm test` | 208 项通过，0 项失败 |
+| `node --test --test-reporter=spec tests/s5-gate-client.test.ts tests/s5-forge.test.ts tests/s5-gate.test.ts` | 11 项通过，0 项失败 |
 | `./node_modules/.bin/tsc --noEmit -p tsconfig.json` | 通过 |
 | `./node_modules/.bin/tsc --noEmit -p tsconfig.pure.json` | 通过 |
 | `git diff --check` | 通过 |
@@ -77,9 +78,22 @@
 {"label": "GET v5 /pull_request_settings", "http": 200, "result": {"only_allow_merge_if_pipeline_succeeds": false}}
 ```
 
+### GitCode 实测其他检查、分支保护及必需代码审查
+
+另开合成 PR #6，目标分支只允许仓主合并，禁止直接推送。项目临时开启通用流水线门禁。`dsh-review` 没有评审记录时，只发布一个独立单元测试检查 `s5-fixture-unit-tests` 的成功状态，GitCode 对仓主返回可合并。开发机器人对保护分支尝试普通合并，平台拒绝并返回 HTTP 405。[测试 PR #6](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/6) · [保护分支设置 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-branches-setting-new/)
+
+配置一名必需代码审查人，单独把仓主指派到 PR。单元测试成功但没有代码审查通过时，仓主普通合并也返回 HTTP 405。随后用评审替身跑通插件，仓主查询当前结论通过后完成代码审查。只改描述中的验收条件，平台保留先前的成功检查和审查，仍返回可合并。实时脚本接入同一 `dsh-review` 服务，读取真实 GitCode PR 后返回非零。实验后关闭 PR，读回审查人数、流水线开关和保护分支列表，均恢复至实验前。[指派代码审查人 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-assignees/) · [代码审查 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-review/)
+
+```jsonl
+{"label": "s5 checker conclusion", "pr": 6, "ci_passed": true, "audit_passed": true, "platform_can_merge": true, "dsh_review_allows": false}
+{"label": "s5 live gate client", "pr": 6, "base": "bc80d3f8d178e3567fe9c08b07a5c0b6f2fa4d60", "head": "fb343eec3d2b2e9fb5548bd6aa276fa25d7877d2", "exit": 1, "stderr": "评审未通过（requirements_changed）"}
+{"label": "GET v5 /pull_request_settings", "http": 200, "result": {"only_allow_merge_if_pipeline_succeeds": false, "approval_required_approvers": 0, "approvers": []}}
+{"label": "GET v5 /protect_branches", "http": 200, "result": []}
+```
+
 ## 待验收与放行影响
 
-- **正式合并门禁。** S4 验证其他名字的成功状态也可能让 GitCode 通用门禁变绿，S5 又证实同一提交的旧绿灯能通过普通合并。启用 `block` 前，需要在测试仓验证可信检查的来源和名称可以被强制要求，并验证合并时实际约束到当前的代码与验收条件。原生 Actions 的触发、必需检查配置及实际合并限制需要单独验收。[GitCode 流水线触发文档](https://docs.gitcode.com/en/docs/help/home/org_project/pipeline/writing-pipelines/configure-triggers/)
+- **正式合并门禁。** 当前个人测试仓的通用开关和必需代码审查均已验证。公开项目设置接口和本仓读回字段尚未确认按检查名称与来源绑定的能力。即便以后能绑定检查，还要验收验收条件在同一提交上变化时，合并入口如何拒绝旧结果。采用合并人查实时结论的流程可保留人工审批，查询与平台合并之间仍有并发窗口。自动强制阻断要由受信的合并入口核对已固定的代码和验收依据，或由平台原生提供同等约束。[GitCode PR 项目设置](https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pull-request-settings/)
 - **平台适配。** 两套适配器已通过本地契约测试，新版 GitCode 发布已在 PR #5 验证。提交切换与发布之间的窗口仍待联调。GitHub 写入待远端验收，评论发布需要能从 `/user` 识别作者的凭据。生产端的分支保护、评审账号权限和门禁消费方尚未启用。[GitCode 评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/)
 - **需求依据。** 本轮验证 PR 写了可用的章节、评审看到的内容与当前内容相同。原始需求的权威来源、负责人确认和语义是否满足仍需团队场景验证。S6 建议用手工关联的工单跑通人写和 SuperAgent 写的 PR。S7 接入工单关联、按需订阅和补读，已有约定继续适用。
 - **完成条件。** S3 的团队样本与上线底线待确认。S5 暂缓完成标签。本轮沿用本地提交，未调用模型服务。

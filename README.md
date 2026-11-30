@@ -139,7 +139,13 @@ dsh plugin --profile review add "link:/opt/dsh-review"
 
 启用评审查询后，PR 描述可用 Markdown 二级标题 `## 验收条件` 或 `## Acceptance Criteria`，正文写能核对的行为，例如「金额恰好达到门槛时通过」。标题和完整描述必须在评审输入限额内。未提供可用验收条件时仍会评审代码，门禁查询会报告 `requirements_missing`。修改标题或描述后要人工发起重审，原通过结论会在门禁查询时失效。已保存的早期评审记录需要重审一次才能作为门禁依据。
 
-`GET /review/api/gate` 接收 `repo`、`pr`、`base` 和 `head`。消费方通过受控网络请求，且只在 `200` 响应的 `allowed` 为 `true` 时继续。该接口查的是当前证据，平台能否在同一提交的验收条件变化后撤销已成功的检查，要在启用强制合并门禁之前验收。
+`GET /review/api/gate` 接收 `repo`、`pr`、`base` 和 `head`。在受控 CI 或审批终端预先注入 `DSH_REVIEW_GATE_TOKEN`，用受保护分支中的脚本和配置在合并前查询。
+
+```bash
+node scripts/check-review-gate.mjs "$REVIEW_ORIGIN" "$REPO" "$PR" "$BASE_SHA" "$HEAD_SHA"
+```
+
+脚本只在服务实时返回该仓库、PR 和两个提交的明确通过结论时退出 `0`。GitCode 个人测试仓的通用流水线检查会保留同一提交上的旧成功。启用平台强制阻断前，需要验证实际合并流程会强制读取当前结论。
 
 **第六步，启动。**
 
