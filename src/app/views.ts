@@ -134,7 +134,7 @@ export function renderRunDetail(data: RunDetailData): string {
   return page(`${run.repo} #${run.pr}`, `
 <h1>${escapeHtml(run.repo)} #${run.pr} · 自动修复 ${run.round} 轮 · 尝试 ${run.attempt ?? 1}</h1>
 <div class="meta">
-  状态 ${escapeHtml(run.status)} · 结论 ${escapeHtml(conclusion)} · 触发 ${escapeHtml(run.trigger)} ·
+  状态 ${escapeHtml(run.status)} · 代码评审结论 ${escapeHtml(conclusion)} · 触发 ${escapeHtml(run.trigger)} ·
   档位 ${escapeHtml(run.depth)} · 模式 ${escapeHtml(run.mode)} ·
   base ${escapeHtml(run.baseSha.slice(0, 10))} · head ${escapeHtml(run.headSha.slice(0, 10))}
   ${run.since ? ` · since ${escapeHtml(run.since.slice(0, 10))}` : ''} ·

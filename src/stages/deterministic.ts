@@ -10,29 +10,33 @@ import { currentFingerprint, normalizeCode } from '../core/fingerprint.ts'
 import { oversize } from '../core/budget.ts'
 import { invariantFingerprintLifecycle, severitiesForRound } from '../core/invariants.ts'
 import { sanitize, sanitizeFinding } from '../core/sanitize.ts'
+import { reviewIntent, sameReviewIntent } from '../core/review-intent.ts'
 import type { Category, Finding, Severity } from '../core/model.ts'
 
 const RULE_FILES = ['AGENTS.md', 'REVIEW.md']
 const RULE_DIR_PREFIX = '.dsh-review/'
+const MISSING_CRITERIA = '缺少可用的 PR 验收条件。代码评审继续，需求达成待确认。'
 
 /** 从 base 版本读规则文件。规则只信 base，因为 PR 可以顺手改掉规则把自己放过去。 */
 export const collect: StageFn = async (state, deps) => {
   const { repoPath } = state
-  const { baseSha, headSha, since } = state.run
-  state.diff = await deps.vcs.diff(repoPath, since ?? baseSha, headSha)
-  for (const finding of state.findings) {
-    if (finding.status === 'blocking' && finding.carriedStatus === 'blocking' &&
-        state.diff.changedFiles.includes(finding.defectLocation.path)) finding.status = 'stale'
-  }
+  const { baseSha, headSha } = state.run
   if (state.run.pr > 0) {
     const pull = await deps.forge.getPull(state.run.repo, state.run.pr)
     if (pull && (pull.baseSha !== baseSha || pull.headSha !== headSha)) {
       return 'PR 版本已变化，当前运行无法确认对应的标题和描述'
     }
-    if (pull) state.intent = {
-      title: sanitize(pull.title).text.slice(0, 500),
-      description: sanitize(pull.description).text.slice(0, 4000),
+    const intent = pull ? reviewIntent(pull) : undefined
+    state.intent = intent
+    if (!intent?.hasAcceptanceCriteria && !state.notes.includes(MISSING_CRITERIA)) state.notes.push(MISSING_CRITERIA)
+    if (state.run.since && (!intent || !sameReviewIntent(state.priorIntent, intent))) {
+      state.run.since = undefined
     }
+  }
+  state.diff = await deps.vcs.diff(repoPath, state.run.since ?? baseSha, headSha)
+  for (const finding of state.findings) {
+    if (finding.status === 'blocking' && finding.carriedStatus === 'blocking' &&
+        state.diff.changedFiles.includes(finding.defectLocation.path)) finding.status = 'stale'
   }
 
   const snapshot: RuleSnapshot = { present: [] }

@@ -13,6 +13,7 @@ import { startServer } from '../src/app/http.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
 import { stageTable } from '../src/stages/index.ts'
 import type { PullDetail } from '../src/core/ports.ts'
+import { reviewIntent } from '../src/core/review-intent.ts'
 
 const repo = 'fixture/review'
 const token = 'local-gate-test-token'
@@ -22,16 +23,29 @@ const gate = { token, repositories: new Set([repo]) }
 const authorization = `Bearer ${token}`
 
 function version(baseSha = base, headSha = head): PullDetail {
-  return { number: 1, author: 'fixture', baseSha, headSha, updatedAt: '', title: 'Review eligibility', description: '' }
+  return {
+    number: 1, author: 'fixture', baseSha, headSha, updatedAt: '', title: 'Review eligibility',
+    description: '## 验收条件\n- 恰好达到门槛时通过。',
+  }
 }
 
 function query(baseSha = base, headSha = head, repository = repo): URLSearchParams {
   return new URLSearchParams({ repo: repository, pr: '1', base: baseSha, head: headSha })
 }
 
+test('验收条件跳过空模板、隐藏注释、代码块和超长内容', () => {
+  const input = (description: string) => reviewIntent({ title: 'Threshold', description })
+  for (const body of ['', '## 验收条件\n<!-- 填在这里 -->', '## 验收条件\n- [ ] 待补充',
+    '```md\n## Acceptance Criteria\nExample\n```', '## 验收条件\n## 其他信息\n- 安装依赖',
+    `## 验收条件\n保持行为。\n${'示例'.repeat(2100)}`]) {
+    assert.equal(input(body).hasAcceptanceCriteria, false)
+  }
+  assert.equal(input('## Acceptance Criteria\n- Retain exact equality.').hasAcceptanceCriteria, true)
+})
+
 test('门禁检查先核对凭据和授权仓库，再访问平台与本地结果', async () => {
   const unreachable = async (): Promise<never> => assert.fail('unauthorized request accessed a dependency')
-  const deps = { gate, forge: { getPull: unreachable }, scheduler: { conclusion: unreachable } }
+  const deps = { gate, forge: { getPull: unreachable }, scheduler: { gateConclusion: unreachable } }
   assert.equal((await readGate({ ...deps, gate: undefined }, authorization, query())).status, 404)
   assert.equal((await readGate(deps, undefined, query())).status, 401)
   assert.equal((await readGate(deps, 'Bearer wrong-token', query())).status, 401)
@@ -48,16 +62,26 @@ test('读结果期间平台切换版本时拒绝过期结果', async () => {
   const response = await readGate({
     gate,
     forge: { getPull: async () => ++reads === 1 ? version() : version('c'.repeat(40)) },
-    scheduler: { conclusion: async () => 'pass' },
+    scheduler: { gateConclusion: async () => ({ conclusion: 'pass' }) },
   }, authorization, query())
   assert.deepEqual(response, { status: 409, body: { allowed: false, error: 'stale_version' } })
+})
+
+test('读结果期间同一提交的验收条件发生变化时拒绝放行', async () => {
+  let reads = 0
+  const response = await readGate({
+    gate,
+    forge: { getPull: async () => ++reads === 1 ? version() : { ...version(), description: '## 验收条件\n- 向下取整。' } },
+    scheduler: { gateConclusion: async () => ({ conclusion: 'pass' }) },
+  }, authorization, query())
+  assert.deepEqual(response, { status: 409, body: { allowed: false, error: 'stale_requirements' } })
 })
 
 test('平台或审查记录无法读取时拒绝放行并隐藏底层错误', async () => {
   const fail = async () => { throw new Error('private data from configured dependency') }
   for (const deps of [
-    { forge: { getPull: fail }, scheduler: { conclusion: async () => 'pass' as const } },
-    { forge: { getPull: async () => version() }, scheduler: { conclusion: fail } },
+    { forge: { getPull: fail }, scheduler: { gateConclusion: async () => ({ conclusion: 'pass' as const }) } },
+    { forge: { getPull: async () => version() }, scheduler: { gateConclusion: fail } },
   ]) {
     const response = await readGate({ gate, ...deps }, authorization, query())
     assert.deepEqual(response, { status: 503, body: { allowed: false, error: 'review_unavailable' } })
@@ -83,7 +107,7 @@ test('通过真实 HTTP 和 Git 回放验证新提交不会借用旧绿灯', asy
     const baseSha = commit('export const eligible = (x, minimum) => x >= minimum', 'base')
     const goodSha = commit('// Includes the minimum\nexport const eligible = (x, minimum) => x >= minimum', 'document eligibility')
     const badSha = commit('// Includes the minimum\nexport const eligible = (x, minimum) => x > minimum', 'change threshold')
-    const details = { 1: version(baseSha, goodSha) }
+    const details = { 1: { ...version(baseSha, goodSha), description: '## 验收条件\n<!-- 请填写 -->\n- [ ] TBD' } }
     const forge = new FakeForge({ details })
     forge.readMergeable = async () => assert.fail('gate read a platform merge check')
     const clean = new FakeAgentRunner()
@@ -110,17 +134,39 @@ test('通过真实 HTTP 和 Git 回放验证新提交不会借用旧绿灯', asy
       const missing = await check(goodSha)
       assert.deepEqual(missing, { http: 200, body: { repo, pr: 1, base: baseSha, head: goodSha, conclusion: 'missing', allowed: false } })
       await reevaluate(goodSha)
+      const noCriteria = await check(goodSha)
+      assert.deepEqual(noCriteria, { http: 200, body: { repo, pr: 1, base: baseSha, head: goodSha,
+        conclusion: 'needs_human', reason: 'requirements_missing', allowed: false } })
+      details[1] = version(baseSha, goodSha)
+      const changedCriteria = await check(goodSha)
+      assert.deepEqual(changedCriteria, { http: 200, body: { repo, pr: 1, base: baseSha, head: goodSha,
+        conclusion: 'needs_human', reason: 'requirements_changed', allowed: false } })
+      const manual = await scheduler.submit({ repo, pr: 1, baseSha, headSha: goodSha, repoPath,
+        depth: 'standard', trigger: 'manual', rerun: true })
+      await scheduler.start(manual.runId)
       const passed = await check(goodSha)
       assert.deepEqual(passed, { http: 200, body: { repo, pr: 1, base: baseSha, head: goodSha, conclusion: 'pass', allowed: true } })
-      details[1] = version(baseSha, badSha)
+      const saved = await store.loadProgress(manual.runId)
+      assert.ok(saved)
+      const legacy = JSON.parse(saved)
+      delete legacy.intent.hasAcceptanceCriteria
+      await store.saveProgress(manual.runId, JSON.stringify(legacy))
+      const legacyRun = await check(goodSha)
+      assert.deepEqual(legacyRun, { http: 200, body: { repo, pr: 1, base: baseSha, head: goodSha,
+        conclusion: 'needs_human', reason: 'requirements_unreviewed', allowed: false } })
+      await store.saveProgress(manual.runId, saved)
+      details[1] = { ...version(baseSha, badSha), description: '## Acceptance Criteria\n- Preserve equality and reject negative amounts.' }
       const stale = await check(goodSha)
       assert.deepEqual(stale, { http: 409, body: { error: 'stale_version', allowed: false } })
       assert.deepEqual(await check(badSha), { http: 200, body: { repo, pr: 1, base: baseSha, head: badSha, conclusion: 'missing', allowed: false } })
-      await reevaluate(badSha)
+      const newer = await scheduler.submit({ repo, pr: 1, baseSha, headSha: badSha, repoPath, depth: 'standard', trigger: 'human_push' })
+      assert.equal((await store.getRun(newer.runId))?.since, goodSha)
+      await scheduler.start(newer.runId)
+      assert.equal((await store.getRun(newer.runId))?.since, undefined, '验收条件变化时必须重新审完整改动')
       const blocked = await check(badSha)
       assert.deepEqual(blocked, { http: 200, body: { repo, pr: 1, base: baseSha, head: badSha, conclusion: 'needs_fix', allowed: false } })
       assert.deepEqual(forge.writes, [])
-      console.log(JSON.stringify({ passed, stale, blocked, platformWrites: forge.writes.length }))
+      console.log(JSON.stringify({ noCriteria, changedCriteria, passed, stale, blocked, platformWrites: forge.writes.length }))
     } finally {
       await server.close()
     }

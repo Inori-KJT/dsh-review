@@ -9,6 +9,7 @@ import type { AgentRunner, DiffSummary, ForgePort, SubmittedFinding, VcsPort } f
 import type { CancelSignal } from './stage.ts'
 import { PRESETS, type DepthPreset } from './pipeline.ts'
 import { emptyUsed, type BudgetUsed } from './budget.ts'
+import type { ReviewIntent } from './review-intent.ts'
 
 /** 从 base 版本读到的规则文件快照。规则只信 base，不信 PR head。 */
 export interface RuleSnapshot {
@@ -29,7 +30,8 @@ export interface PipelineState {
   /** collect 产出。 */
   diff?: DiffSummary
   baseRules?: RuleSnapshot
-  intent?: { title: string; description: string }
+  intent?: ReviewIntent
+  priorIntent?: ReviewIntent
   /** PR 是否改动了规则文件；是则生成一条 held 发现。 */
   ruleFilesTouched: string[]
   /** 该 PR 已发布过的指纹及其状态，collect 时载入。 */

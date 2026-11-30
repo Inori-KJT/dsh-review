@@ -233,10 +233,10 @@ export class SqliteStore implements StorePort {
 
   async updateRun(run: Run): Promise<void> {
     this.db.prepare(`UPDATE runs SET status = ?, cursor = ?, round = ?, depth = ?, mode = ?,
-      usage = ?, updated_at = ?, state_meta = ? WHERE id = ? AND superseded_by IS NULL
+      usage = ?, updated_at = ?, state_meta = ?, since_sha = ? WHERE id = ? AND superseded_by IS NULL
       AND (status NOT IN ('cancelled', 'paused') OR status = ?)`).run(
       run.status, run.cursor, run.round, run.depth, run.mode,
-      JSON.stringify(run.usage), run.updatedAt, runMetadata(run), run.id, run.status,
+      JSON.stringify(run.usage), run.updatedAt, runMetadata(run), run.since ?? null, run.id, run.status,
     )
   }
 

@@ -15,6 +15,7 @@ import type { ForgePort, StorePort } from '../core/ports.ts'
 import { newRun, runPipeline, type PipelineState, type RunDeps, type StageTable } from '../core/run.ts'
 import { invariantCircuitBreaker, MAX_ROUNDS } from '../core/invariants.ts'
 import { blockingState, reviewConclusion } from '../core/review-state.ts'
+import { sameReviewIntent, type ReviewIntent } from '../core/review-intent.ts'
 import { sanitize } from '../core/sanitize.ts'
 import { isTerminal } from '../core/model.ts'
 import { mayStartSession } from '../core/budget.ts'
@@ -175,12 +176,39 @@ export class Scheduler {
 
   /** 门禁查询由当前版本和发现推导，拒绝读取过期版本的通过结论。 */
   async conclusion(repo: string, pr: number, base: string, head: string): Promise<ReviewConclusion> {
+    const data = await this.currentReview(repo, pr, base, head)
+    return data ? reviewConclusion(data.run, data.findings, data.votes) : 'missing'
+  }
+
+  async gateConclusion(repo: string, pr: number, base: string, head: string, intent: ReviewIntent): Promise<{
+    conclusion: ReviewConclusion
+    reason?: 'requirements_missing' | 'requirements_unreviewed' | 'requirements_changed'
+  }> {
+    const data = await this.currentReview(repo, pr, base, head)
+    if (!data?.run) return { conclusion: 'missing' }
+    const runId = data.run.id
+    const conclusion = reviewConclusion(data.run, data.findings, data.votes)
+    if (conclusion !== 'pass') return { conclusion }
+    if (!intent.hasAcceptanceCriteria) return { conclusion: 'needs_human', reason: 'requirements_missing' }
+    const reviewed = await this.reviewedIntent(runId)
+    if ((await this.store.currentRun(repo, pr))?.id !== runId) return { conclusion: 'missing' }
+    if (!reviewed) return { conclusion: 'needs_human', reason: 'requirements_unreviewed' }
+    if (!sameReviewIntent(reviewed, intent)) return { conclusion: 'needs_human', reason: 'requirements_changed' }
+    return { conclusion }
+  }
+
+  private async reviewedIntent(runId: string): Promise<ReviewIntent | undefined> {
+    const progress = await this.store.loadProgress(runId)
+    const intent = progress ? (JSON.parse(progress) as Partial<PipelineState>).intent : undefined
+    return typeof intent?.hasAcceptanceCriteria === 'boolean' ? intent : undefined
+  }
+
+  private async currentReview(repo: string, pr: number, base: string, head: string) {
     const run = await this.store.currentRun(repo, pr)
-    if (!run || run.baseSha !== base || run.headSha !== head) return 'missing'
+    if (!run || run.baseSha !== base || run.headSha !== head) return undefined
     const data = await this.inspect(run.id)
     const current = await this.store.currentRun(repo, pr)
-    if (current?.id !== run.id) return 'missing'
-    return reviewConclusion(data.run, data.findings, data.votes)
+    return current?.id === run.id ? data : undefined
   }
 
   async start(runId: string, from?: StageId): Promise<PipelineState | undefined> {
@@ -300,6 +328,10 @@ export class Scheduler {
     })
     Object.assign(state.run, run, { cursor: from ?? run.cursor, status: 'running' })
     state.startedAt = Date.parse(run.createdAt)
+    if (state.run.cursor === 'collect' && run.pr > 0 && run.since) {
+      const prior = await this.store.findRunByVersion(run.repo, run.pr, run.baseSha, run.since)
+      if (prior) state.priorIntent = await this.reviewedIntent(prior.id)
+    }
     await this.store.updateRun(state.run)
     state.findings = persistedFindings
     // 恢复 collect / plan 的产物，否则从 plan 起会认为"没有 diff"而停下。

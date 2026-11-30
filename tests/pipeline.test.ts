@@ -15,6 +15,7 @@ import { applyVerdicts } from '../src/stages/agents.ts'
 import { FakeVcs, FakeForge, FakeAgentRunner, sampleDiff, sampleFinding } from '../src/adapters/fakes.ts'
 import { fingerprintV1, normalizeCode } from '../src/core/fingerprint.ts'
 import { sanitize } from '../src/core/sanitize.ts'
+import { reviewIntent } from '../src/core/review-intent.ts'
 import type { SubmittedVerdict } from '../src/core/ports.ts'
 
 const BASE = 'aaa111'
@@ -256,7 +257,10 @@ test('第 2 轮：diff 用 since..head，而不是 base..head', async () => {
   const mid = 'ccc333'
   const { vcs, deps: runDeps } = deps({ finders: { correctness: [], security: [] } })
   const state = makeState({ round: 2, since: mid })
-  await runPipeline(state, runDeps, stageTable)
+  const metadata = { title: 'Validate input', description: '## 验收条件\n- 保持空值校验。' }
+  const forge = new FakeForge({ details: { 7: { ...metadata, number: 7, baseSha: BASE, headSha: HEAD, author: 'dev', updatedAt: '' } } })
+  state.priorIntent = reviewIntent(metadata)
+  await runPipeline(state, { ...runDeps, forge }, stageTable)
   assert.deepEqual(vcs.diffCalls, [{ base: mid, head: HEAD }])
 })
 
