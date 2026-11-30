@@ -16,6 +16,7 @@ import { reviewDisposition } from '../core/review-disposition.ts'
 import type { ForgePort, StorePort } from '../core/ports.ts'
 import { ReviewStateError, type Scheduler } from './scheduler.ts'
 import { reviewConclusion } from '../core/review-state.ts'
+import { readGate, type GateAccess } from './gate.ts'
 
 const panelActor = { type: 'human', name: 'panel-user' } as const
 import {
@@ -28,6 +29,8 @@ export interface HttpDeps {
   scheduler: Scheduler
   /** 取 PR 的 base/head 用。 */
   forge: ForgePort
+  /** 凭当前版本查询结论的服务身份及仓库授权。 */
+  gate?: GateAccess
   /** 地图：仓库 → 本地克隆路径。 */
   repoPathFor: (repo: string) => string
   /** 允许的 Host，默认只允许 127.0.0.1 与本机 hostname。 */
@@ -102,6 +105,14 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
     }
 
     try {
+      if (method === 'GET' && path === '/review/api/gate') {
+        response.setHeader('Cache-Control', 'no-store')
+        const result = await readGate(deps, request.headers.authorization, url.searchParams)
+        if (result.status === 401) response.setHeader('WWW-Authenticate', 'Bearer')
+        respondJson(response, result.status, result.body)
+        return
+      }
+
       // ---------- 健康检查 ----------
       if (method === 'GET' && path === '/review/api/health') {
         respondJson(response, 200, { ok: true, at: new Date(now()).toISOString() })

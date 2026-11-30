@@ -186,9 +186,9 @@ const PULL_JSON = {
 }
 
 function fakeFetch(payload: unknown, status = 200) {
-  const calls: string[] = []
-  const impl = (async (input: string | URL) => {
-    calls.push(String(input))
+  const calls: Array<{ url: URL; init?: RequestInit }> = []
+  const impl = (async (input: string | URL, init?: RequestInit) => {
+    calls.push({ url: new URL(input), init })
     return {
       ok: status >= 200 && status < 300,
       status,
@@ -208,8 +208,10 @@ test('listPulls 解析出 head/base/author', async () => {
   assert.equal(pulls[0].headSha, PULL_JSON.head.sha)
   assert.equal(pulls[0].baseSha, PULL_JSON.base.sha)
   assert.equal(pulls[0].author, 'Zuocx_95')
-  // 令牌只出现在请求 URL 的查询参数里。
-  assert.match(calls[0], /access_token=test-token/)
+  assert.equal(calls[0].url.origin, 'https://api.gitcode.com')
+  assert.equal(calls[0].url.searchParams.has('access_token'), false)
+  assert.equal(new Headers(calls[0].init?.headers).get('authorization'), 'Bearer test-token')
+  assert.equal(calls[0].init?.redirect, 'error')
 })
 
 test('getPull 返回标题与描述', async () => {

@@ -26,6 +26,8 @@ export interface ReviewConfig {
   repos: Record<string, string>
   /** 允许发布的仓库，缺省为空。 */
   writableRepos?: string[]
+  /** 允许流水线读取结论的仓库。凭据从 DSH_REVIEW_GATE_TOKEN 读取。 */
+  gateRepos?: string[]
   /** 只监听这些仓库；缺省为 repos 的全部键。 */
   targets?: string[]
   /** 轮询间隔，秒。 */
@@ -67,6 +69,14 @@ export async function apply(ctx: {
       (!Array.isArray(config.writableRepos) || config.writableRepos.some(repo => typeof repo !== 'string'))) {
     throw new Error('dsh-review 配置 writableRepos 必须是字符串数组')
   }
+  const gateToken = process.env.DSH_REVIEW_GATE_TOKEN
+  if (config.gateRepos !== undefined &&
+      (!Array.isArray(config.gateRepos) ||
+        config.gateRepos.some(repo => typeof repo !== 'string' || !Object.hasOwn(config.repos, repo)) ||
+        (config.gateRepos.length > 0 && (!gateToken || /[\s,]/.test(gateToken))))) {
+    throw new Error('dsh-review 门禁查询需要已配置的 gateRepos 和 DSH_REVIEW_GATE_TOKEN')
+  }
+  const gate = config.gateRepos?.length && gateToken ? { token: gateToken, repositories: new Set(config.gateRepos) } : undefined
   probe('config loaded: ' + Object.keys(config).join(','))
 
   if (config.tokenConfigPath) process.env.GITCODE_CONFIG = config.tokenConfigPath
@@ -88,6 +98,7 @@ export async function apply(ctx: {
     store: deps.store,
     scheduler: deps.scheduler,
     forge: deps.forge,
+    gate,
     repoPathFor: repo => config.repos[repo] ?? '',
     port: config.port ?? 3087,
   })

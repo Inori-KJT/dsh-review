@@ -5,7 +5,7 @@
  * 因为 MVP 的发布模式是"只记录"，任何向平台写的内容都不许从这个类出去。
  *
  * 认证用访问令牌，从 GITCODE_TOKEN 环境变量或 GITCODE_CONFIG 指向的 JSON 文件读。
- * 令牌只进请求参数，不进日志、不进返回值。
+ * 令牌通过 Authorization 请求头发送。
  */
 import { readFileSync } from 'node:fs'
 
@@ -21,7 +21,7 @@ export class NotEnabled extends Error {
 }
 
 export interface GitCodeOptions {
-  /** API 根，默认 https://gitcode.com/api/v5 */
+  /** API 根，默认 https://api.gitcode.com/api/v5 */
   apiBase?: string
   /** 直接给的令牌；不给则依次看 GITCODE_TOKEN 与 GITCODE_CONFIG。 */
   token?: string
@@ -49,7 +49,7 @@ export class GitCodeForge implements ForgePort {
   private readonly fetchImpl: typeof fetch
 
   constructor(options: GitCodeOptions = {}) {
-    this.apiBase = (options.apiBase ?? 'https://gitcode.com/api/v5').replace(/\/+$/, '')
+    this.apiBase = (options.apiBase ?? 'https://api.gitcode.com/api/v5').replace(/\/+$/, '')
     this.token = readToken(options)
     this.timeoutMs = options.timeoutMs ?? 20000
     this.fetchImpl = options.fetchImpl ?? fetch
@@ -58,15 +58,15 @@ export class GitCodeForge implements ForgePort {
   private async get<T>(path: string, query: Record<string, string | number> = {}): Promise<T> {
     const url = new URL(`${this.apiBase}${path}`)
     for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value))
-    // 令牌只在这里出现，绝不进日志。
-    url.searchParams.set('access_token', this.token)
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.timeoutMs)
     try {
-      const response = await this.fetchImpl(url, { signal: controller.signal, headers: { accept: 'application/json' } })
+      const response = await this.fetchImpl(url, {
+        signal: controller.signal, redirect: 'error',
+        headers: { accept: 'application/json', authorization: `Bearer ${this.token}` },
+      })
       if (!response.ok) {
-        const body = await response.text().catch(() => '')
-        throw new Error(`GitCode ${path} 返回 ${response.status}: ${body.slice(0, 200)}`)
+        throw new Error(`GitCode ${path} 返回 ${response.status}`)
       }
       return await response.json() as T
     } finally {
