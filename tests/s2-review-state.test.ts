@@ -251,3 +251,28 @@ test('S2：提供方恢复后重试成功，未重跑已确认的 collect', asyn
     await store.close()
   }
 })
+
+test('真实模型会话返回失败且重试耗尽会话预算时，仍记为 review_failed', async () => {
+  const store = new SqliteStore(':memory:')
+  try {
+    let calls = 0
+    const agents: AgentRunner = {
+      async run() {
+        calls += 1
+        return { sessionId: String(calls), items: [], usage: { turns: 1, durationMs: 20 }, ended: 'error' }
+      },
+    }
+    const scheduler = new Scheduler({
+      store, table: stageTable, deps: { vcs: new FakeVcs({ diff: sampleDiff() }), agents, forge: new FakeForge() },
+    })
+    const { runId } = await scheduler.submit({
+      repo, repoPath: '/fixture', pr: 12, baseSha: 'base', headSha: 'failed', depth: 'quick',
+    })
+    await scheduler.start(runId)
+    assert.equal(calls, 2)
+    assert.equal((await store.getRun(runId))?.failures, 2)
+    assert.equal(await scheduler.conclusion(repo, 12, 'base', 'failed'), 'review_failed')
+  } finally {
+    await store.close()
+  }
+})

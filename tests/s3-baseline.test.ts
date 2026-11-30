@@ -101,7 +101,6 @@ test('任一门槛无数据或误阻断超限时保持 hold，夹具结果永不
 test('DSH 结算用量不重复计费，重试计入且缺失保持未知', () => {
   const meter = new BaselineUsageMeter()
   meter.track('session')
-  meter.observe('session', { type: 'turn/start' })
   const usage = { inputTokens: 20, outputTokens: 5, cacheReadTokens: 3, reasoningTokens: 2 }
   const event = { data: { turn: 1, step: 0, usage } }
   meter.observe('session', { ...event, type: 'assistant/attempt' })
@@ -111,7 +110,6 @@ test('DSH 结算用量不重复计费，重试计入且缺失保持未知', () =
     type: 'assistant/message',
     data: { turn: 1, step: 0, stream: [{ type: 'chunk', chunk: { type: 'usage', usage: { totalTokens: 31 } } }] },
   })
-  assert.equal(meter.turns('session'), 1)
   assert.equal(meter.takeTokens('session'), 59)
   meter.track('missing')
   meter.observe('missing', { ...event, type: 'assistant/message' })

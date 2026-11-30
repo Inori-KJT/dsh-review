@@ -17,7 +17,10 @@ import { invariantCircuitBreaker, MAX_ROUNDS } from '../core/invariants.ts'
 import { blockingState, reviewConclusion } from '../core/review-state.ts'
 import { sanitize } from '../core/sanitize.ts'
 import { isTerminal } from '../core/model.ts'
-import { nextStage } from '../core/pipeline.ts'
+import { mayStartSession } from '../core/budget.ts'
+import { nextStage, PRESETS } from '../core/pipeline.ts'
+
+class RetryBudgetExhausted extends Error {}
 
 export interface SubmitRequest {
   repo: string
@@ -197,7 +200,7 @@ export class Scheduler {
           const latest = await this.store.getRun(runId)
           if (!latest || isTerminal(latest.status) || latest.status === 'paused') return undefined
           latest.failures = (latest.failures ?? 0) + 1
-          latest.status = latest.failures >= 3 ? 'failed' : 'queued'
+          latest.status = latest.failures >= 3 || error instanceof RetryBudgetExhausted ? 'failed' : 'queued'
           latest.updatedAt = new Date(this.now()).toISOString()
           await this.store.updateRun(latest)
           const message = sanitize(error instanceof Error ? error.message : String(error)).text.slice(0, 1000)
@@ -374,6 +377,13 @@ export class Scheduler {
         let saved: Partial<PipelineState> = {}
         try { if (progress) saved = JSON.parse(progress) as Partial<PipelineState> } catch {}
         await this.store.saveProgress(runId, JSON.stringify({ ...saved, used: state.used }))
+        if (state.run.cursor === 'find' || state.run.cursor === 'verify') {
+          const budget = mayStartSession(PRESETS[state.run.depth].limits, state.used)
+          if (budget) {
+            const message = error instanceof Error ? error.message : String(error)
+            throw new RetryBudgetExhausted(`${message}，重试停止：${budget}`, { cause: error })
+          }
+        }
       }
       throw error
     } finally {

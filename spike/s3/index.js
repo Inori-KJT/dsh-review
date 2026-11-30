@@ -25,12 +25,13 @@ export async function apply(ctx) {
   const dsh = new DshAgentRunner(ctx, {
     finderPreset: 'dsh-review-finder', verifierPreset: 'dsh-review-verifier',
     readOnlyTools: DEFAULT_READ_ONLY_TOOLS, onSession: ({ sessionId }) => meter.track(sessionId),
-    turnCounter: id => meter.turns(id),
   })
   const runner = {
     async run(request) {
       const result = await dsh.run(request)
-      return { ...result, usage: { ...result.usage, tokens: meter.takeTokens(result.sessionId) } }
+      const reported = meter.takeTokens(result.sessionId)
+      const tokens = result.ended === 'error' && reported === 0 ? undefined : reported
+      return { ...result, usage: { ...result.usage, tokens } }
     },
   }
   void runBaseline({

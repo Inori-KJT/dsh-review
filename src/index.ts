@@ -38,8 +38,6 @@ export interface ReviewConfig {
   resumeOnStart?: boolean
 }
 
-const turnCounts = new Map<string, number>()
-
 /**
  * 文件探针。存在理由：宿主这条启动路径上 ctx.logger 的输出不可见，
  * 而"插件装了但没生效"与"生效了但某步抛错"必须能区分。
@@ -71,31 +69,17 @@ export async function apply(ctx: {
   }
   probe('config loaded: ' + Object.keys(config).join(','))
 
-  // 回合数只有宿主数得出来，所以在这里挂监听并交给适配器。
-  try {
-    ctx.on?.('session/event', (...args: unknown[]) => {
-      const event = args[1] as { type?: string } | undefined
-      if (event?.type !== 'turn/start') return
-      const session = args[0] as { id?: string; header?: { id?: string } } | undefined
-      const id = String(session?.id ?? session?.header?.id ?? '')
-      if (id) turnCounts.set(id, (turnCounts.get(id) ?? 0) + 1)
-    })
-    probe('session/event listener attached')
-  } catch (error) {
-    probe('session/event listener failed: ' + String(error))
-    ctx.logger?.warn('dsh-review 无法挂上 session/event 监听：%s', String(error))
-  }
-
   if (config.tokenConfigPath) process.env.GITCODE_CONFIG = config.tokenConfigPath
 
   probe('building deps')
   const deps: CliDeps = buildDeps({
     statePath: config.stateDir + '/dsh-review.sqlite',
-    sessionHost: { sessionController: ctx.sessionController, workspaceRegistry: ctx.workspaceRegistry },
+    sessionHost: {
+      sessionController: ctx.sessionController, workspaceRegistry: ctx.workspaceRegistry, on: ctx.on?.bind(ctx),
+    },
     repoPaths: config.repos,
     writableRepos: config.writableRepos,
     maxConcurrent: 2,
-    turnCounter: sessionId => turnCounts.get(sessionId) ?? 0,
   })
   probe('deps built')
 

@@ -8,12 +8,13 @@
 - `scripts/s3-baseline.mjs` 提供 `mine`、`fixture` 和 `grade`。 `scripts/s3-fixture.mjs` 生成两条历史缺陷、两条注入缺陷、两条干净样本及其真实 Git 提交。脚本审查器故意误拦一条干净样本，验证计数。
 - `spike/s3/index.js` 和 `package.json` 提供单次 DSH 评测入口 `dsh-review/s3`。`src/app/eval-usage.ts` 汇总 DSH 会话事件，避免把同次请求的中间和终态事件重复计数。提供方缺少用量时保留未知。
 - `tests/s3-baseline.test.ts` 增加 8 项测试，覆盖 SZZ 行号回溯、标注确认、命中去重、覆盖与门槛、处置优先级、用量和离线重算。
+- 真实模型冒烟后，`src/adapters/dsh-agent-runner.ts` 和 `src/index.ts` 改用 DSH 的 `turn/end` 事件判定完成、故障和模型输出上限。`src/app/scheduler.ts` 在重试已用完会话预算时保留 `review_failed`。`src/app/run-baseline.ts` 也记录失败会话消耗的回合。新增 4 个回归用例。
 
 ## 测试结果
 
 | 命令 | 结果 |
 | --- | --- |
-| `npm test` | 187 项通过，0 项失败 |
+| `npm test` | 191 项通过，0 项失败 |
 | `./node_modules/.bin/tsc --noEmit -p tsconfig.json` | 通过 |
 | `./node_modules/.bin/tsc --noEmit -p tsconfig.pure.json` | 通过 |
 | `git diff --check` | 通过 |
@@ -60,6 +61,21 @@
 
 ```json
 {"caseId":"injected-fee","hits":1,"tokens":188,"assessment":"fixture"}
+```
+
+### DeepSeek 官方 Flash 冒烟
+
+使用 DSH 隔离 profile 和 OpenAI 兼容接口，Quick 档，只发送本地合成代码。关闭思考，每次输出限 768 tokens，最多允许 8 次上游请求。边界缺陷完成发现和核实，干净样本开始时已用完上游额度，因此缺少干净样本的真实结果。上游返回 8 条成功用量，共 16,795 输入 tokens、1,226 输出 tokens，合计 18,021。按公开的高峰未缓存价格计算约 0.0065 美元，实际费用以账号账单为准。[DeepSeek 定价](https://api-docs.deepseek.com/quick_start/pricing/)
+
+```jsonl
+{"caseId":"injected-boundary","status":"done","complete":true,"hits":1,"hints":1,"sessions":2,"tokens":18021,"wallMs":28246,"falseBlocks":null}
+```
+
+冒烟发现原先可能把请求失败后的空闲会话记录为正常完成。修复后，用同版本的真实 DSH 宿主分别连回环成功样本与返回 HTTP 401 的故障样本。失败按 Quick 的两会话限制停止，无新的外部开销。原始记录摘录如下。
+
+```jsonl
+{"mode":"success","status":"done","complete":true,"hits":1,"sessions":2,"turns":2,"tokens":188}
+{"mode":"HTTP 401","status":"failed","complete":false,"hits":0,"sessions":2,"turns":2,"tokens":null}
 ```
 
 ## 没做的和原因

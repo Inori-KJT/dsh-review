@@ -9,7 +9,6 @@ interface UsageEvent {
 }
 
 interface SessionUsage {
-  turns: number
   closed: Array<number | undefined>
   attempts: Map<string, number | undefined>
 }
@@ -31,16 +30,12 @@ export class BaselineUsageMeter {
   private readonly active = new Map<string, SessionUsage>()
 
   track(id: string): void {
-    this.active.set(id, { turns: 0, closed: [], attempts: new Map() })
+    this.active.set(id, { closed: [], attempts: new Map() })
   }
 
   observe(id: string, event: UsageEvent): void {
     const session = this.active.get(id)
     if (!session) return
-    if (event.type === 'turn/start') {
-      session.turns += 1
-      return
-    }
     const data = event.data
     if (data?.turn === undefined || data.step === undefined) return
     const key = `${data.turn}:${data.step}`
@@ -54,8 +49,6 @@ export class BaselineUsageMeter {
     const tokens = reportedTokens(data.usage ?? chunk?.chunk?.usage)
     if (tokens !== undefined || !session.attempts.has(key)) session.attempts.set(key, tokens)
   }
-
-  turns(id: string): number { return this.active.get(id)?.turns ?? 0 }
 
   takeTokens(id: string): number | undefined {
     const session = this.active.get(id)

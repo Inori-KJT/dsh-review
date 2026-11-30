@@ -203,7 +203,7 @@ test('守卫按 execution.arguments 取参并拒绝越界', async () => {
 
 // ---------- 等待、超时、取消 ----------
 
-test('正常结束：状态先 running 后 idle 即判 done，并记录用量', async () => {
+test('无宿主事件的适配器仍兼容 running/idle 和注入的回合计数', async () => {
   const root = tempTree()
   const agent = new FakeAgent('s5')
   const { instance } = runner(agent, { turnCounter: () => 3 })
@@ -215,6 +215,28 @@ test('正常结束：状态先 running 后 idle 即判 done，并记录用量', 
   assert.equal(result.usage.turns, 3, '回合数应来自注入的计数器')
   assert.ok(result.usage.durationMs > 0, '耗时应有记录')
 })
+
+for (const [reason, expected] of [['completed', 'done'], ['error', 'error'], ['max-tokens', 'budget']] as const) {
+  test(`真实宿主事件 ${reason} 决定评审状态，即使模型在轮询前已回到 idle`, async () => {
+    const agent = new FakeAgent('host-agent')
+    const host = hostWith(agent)
+    let emit: ((...args: unknown[]) => void) | undefined
+    let sessionId = ''
+    host.on = (_event, listener) => { emit = listener }
+    agent.followup = () => {
+      emit?.({ id: 'other-session' }, { type: 'turn/start' })
+      emit?.({ header: { id: sessionId } }, { type: 'turn/start' })
+      emit?.({ id: sessionId }, { type: 'turn/end', data: { reason: { kind: reason } } })
+    }
+    const instance = new DshAgentRunner(host, {
+      finderPreset: 'finder', verifierPreset: 'verifier', readOnlyTools: DEFAULT_READ_ONLY_TOOLS,
+      onSession: session => { sessionId = session.sessionId },
+    })
+    const result = await instance.run(request(tempTree()))
+    assert.equal(result.ended, expected)
+    assert.equal(result.usage.turns, 1)
+  })
+}
 
 test('超时：返回 budget 并取消会话', async () => {
   const root = tempTree()

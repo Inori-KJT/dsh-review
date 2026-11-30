@@ -7,7 +7,7 @@
  *   - 注册工具时 output 必须同时给 schema 与 render
  *   - 守卫读 execution.arguments，不是 execution.args
  *   - 投递来源必须用 user-rpc，自定义来源会被静默丢弃
- *   - 等待靠轮询 agent.status，判据是"先见到 running 再见到 idle"
+ *   - 等待空闲后根据宿主 turn/end 判定完成、失败或耗尽预算
  *
  * 只依赖结构类型，不 import 任何 @deepseek-ai 包，因此可以用假宿主单测。
  */
@@ -47,6 +47,7 @@ export interface SessionHost {
     rename?(request: { sessionId: string; title: string }): Promise<unknown>
   }
   workspaceRegistry: { create(cwd: string): Promise<{ id: string }> }
+  on?: (event: 'session/event', listener: (...args: unknown[]) => void) => void
 }
 
 /* ---------- 选项 ---------- */
@@ -68,6 +69,8 @@ export interface DshAgentRunnerOptions {
 }
 
 export const DEFAULT_READ_ONLY_TOOLS = ['glob', 'grep', 'working_directory']
+
+type TurnProgress = { started: number; ended?: 'done' | 'error' | 'budget' }
 
 /* ---------- 路径围栏 ---------- */
 
@@ -106,11 +109,26 @@ function safeRealpath(path: string): string | undefined {
 export class DshAgentRunner implements AgentRunner {
   private readonly host: SessionHost
   private readonly options: DshAgentRunnerOptions
+  private readonly active = new Map<string, TurnProgress>()
   private seq = 0
 
   constructor(host: SessionHost, options: DshAgentRunnerOptions) {
     this.host = host
     this.options = options
+    host.on?.('session/event', (source, payload) => {
+      const session = source as { id?: string; header?: { id?: string } } | undefined
+      const event = payload as { type?: string; data?: { reason?: { kind?: string } } } | undefined
+      const progress = this.active.get(session?.id ?? session?.header?.id ?? '')
+      if (!progress) return
+      if (event?.type === 'turn/start') {
+        progress.started += 1
+        progress.ended = undefined
+      }
+      if (event?.type === 'turn/end') {
+        const kind = event.data?.reason?.kind
+        progress.ended = kind === 'completed' ? 'done' : kind === 'max-tokens' ? 'budget' : 'error'
+      }
+    })
   }
 
   async run<T>(request: AgentRunnerRequest<T>): Promise<AgentRunnerResult<T>> {
@@ -128,6 +146,8 @@ export class DshAgentRunner implements AgentRunner {
 
     const agent = await this.ensureAgent(sessionId, request.cwd, preset, request)
     if (!agent) return { sessionId, items, usage: { turns: 0, durationMs: Date.now() - startedAt }, ended: 'error' }
+    const progress = this.host.on ? { started: 0 } : undefined
+    if (progress) this.active.set(sessionId, progress)
 
     try {
       // 1 限制工具：只写全局工具名；自己注册的工具对限制免疫。
@@ -246,12 +266,13 @@ export class DshAgentRunner implements AgentRunner {
       agent.followup(message)
 
       // 6 等待：running → idle，或超时/取消。
-      const wait = await this.waitDone(agent, request, startedAt)
+      const wait = await this.waitDone(agent, request, startedAt, progress)
       ended = wait.ended
       if (wait.ended === 'budget' || wait.ended === 'error') {
         try { agent.cancel?.() } catch {}
       }
     } finally {
+      this.active.delete(sessionId)
       for (const dispose of disposers) {
         try { if (typeof dispose === 'function') dispose() } catch {}
       }
@@ -261,7 +282,7 @@ export class DshAgentRunner implements AgentRunner {
       sessionId,
       items,
       usage: {
-        turns: this.options.turnCounter?.(sessionId) ?? 0,
+        turns: progress?.started ?? this.options.turnCounter?.(sessionId) ?? 0,
         durationMs: Date.now() - startedAt,
       },
       ended,
@@ -303,6 +324,7 @@ export class DshAgentRunner implements AgentRunner {
     agent: AgentLike,
     request: AgentRunnerRequest<unknown>,
     startedAt: number,
+    progress?: TurnProgress,
   ): Promise<{ ended: 'done' | 'budget' | 'error' }> {
     const pollMs = this.options.pollMs ?? 500
     const deadline = startedAt + request.budget.maxMs
@@ -311,8 +333,11 @@ export class DshAgentRunner implements AgentRunner {
       if (request.signal?.aborted) return { ended: 'error' }
       const status = agent.status
       if (status === 'running' || status === 'working' || status === 'busy') sawRunning = true
-      if (sawRunning && status === 'idle') return { ended: 'done' }
-      const turns = this.options.turnCounter?.(agent.id) ?? 0
+      if (status === 'idle') {
+        if (progress && (progress.ended || sawRunning)) return { ended: progress.ended ?? 'error' }
+        if (!progress && sawRunning) return { ended: 'done' }
+      }
+      const turns = progress?.started ?? this.options.turnCounter?.(agent.id) ?? 0
       if (request.budget.maxTurns > 0 && turns >= request.budget.maxTurns) return { ended: 'budget' }
       await new Promise(resolveSleep => setTimeout(resolveSleep, pollMs))
     }

@@ -115,6 +115,7 @@ export async function runBaseline(input: {
     samples[sample.id] = sampleIdentity(sample)
     const store = new SqliteStore(':memory:')
     let measuredSessions = 0
+    let measuredTurns = 0
     let missingTokens = false
     let tokens = 0
     const meter: AgentRunner = {
@@ -122,6 +123,7 @@ export async function runBaseline(input: {
         measuredSessions += 1
         try {
           const result = await input.runner.run<T>(request)
+          measuredTurns += result.usage.turns
           const used = result.usage.tokens
           if (typeof used === 'number' && Number.isFinite(used) && used >= 0) tokens += used
           else missingTokens = true
@@ -157,6 +159,7 @@ export async function runBaseline(input: {
       })
       // 已开始但失败的模型调用也算入成本。
       row.sessions = measuredSessions
+      row.turns = measuredTurns
       rows.push(row)
       findingsByCase[sample.id] = evidence
       input.onCase?.(row)
