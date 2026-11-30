@@ -1,12 +1,12 @@
 # S4 GitCode 平台实验报告
 
-测试仓为 [Inori-KJT/Review-Test-for-Codex-on-ttdev](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev)。2026-11-30 在公有个人仓实测，数据和代码均为合成夹具。仓主初始化并测试合并规则，机器人用原有公开仓权限测试行内评论。S4 待补正式审批重置实验。
+测试仓为 [Inori-KJT/Review-Test-for-Codex-on-ttdev](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev)。2026-11-30 在公有个人仓实测，数据和代码均为合成夹具。仓主初始化并测试合并规则，机器人用公开仓权限测试行内评论，并以开发者角色验证状态发布、分支保护和推送后审批重置。
 
 ## 做了什么
 
 - `/mnt/data/zhaochi/.dsh-review-s4/fixture` 保存用于本轮测试的 Git 夹具，包含错误比较、修复版本、独立推进目标分支的版本和最小 Actions 工作流。
-- 同目录的 `authorize` 和 `probe` 负责隐藏输入和平台实验。令牌经 Git 凭据缓存短期存于内存，两个身份的测试范围均限定在授权仓库。报告记录舍弃凭据和 webhook 响应正文后的关键字段。
-- 在 [PR #1](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/1) 验证评论、讨论、半线性规则和机器人权限。在 [PR #2](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/2) 验证外部状态、旧 head 与新 head、平台拒绝合并和最终合并。另做 Push webhook 和原生 Actions 实验。
+- 同目录的 `authorize` 和 `probe` 负责隐藏输入和平台实验。令牌经 Git 凭据缓存短期存于内存，默认缓存 30 分钟，可用 `--minutes` 调整。令牌的平台有效期独立于本地缓存。实验操作限定在授权仓库。报告记录舍弃凭据和 webhook 响应正文后的关键字段。
+- 在 [PR #1](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/1) 验证评论、讨论和半线性规则。在 [PR #2](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/2) 验证外部状态、旧 head 与新 head、平台拒绝合并和最终合并。另做 Push webhook 和原生 Actions 实验。在 PR #3 验证机器人的状态发布和合并权限，在 PR #4 验证人工审批遇到机器人推送如何重置。
 
 ## 测试结果
 
@@ -26,7 +26,7 @@
 | 行内评论 | **能** | 机器人以公开仓原有权限在 `review-probe.mjs:2` 发布评论并读回路径、行号和精确 head。创建接口返回的字符串是讨论 ID，评论列表另有数字 ID。用字符串查询单条评论返回 400，数字 ID 查询成功。[行内评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/) |
 | 解决讨论 | **能** | 同一机器人可以解决、重开自己的讨论。开启讨论门禁时 `resolve_discussion_passed` 随该讨论切换为 false、true。[解决讨论 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-pulls-number-comments-discussions-id/) |
 | 推送触发 webhook | **能，平台侧投递已实测** | 仓主创建仅订阅 Push 的钩子 `92352`，目的地址使用同一公有测试仓的 README 页面。在没有手动触发钩子的情况下，推送后平台记录从 `result_code=0` 变为 `200`，响应是该页面 HTML。实验后钩子已删除，列表为空。实际接收器的 payload、签名和机器人身份识别留待联调。[Webhook 事件格式](https://docs.gitcode.com/docs/help/home/org_project/webhook/webhook-stepup/commit-events/) |
-| 推送重置审批 | **待实测** | 机器人未加入正式成员列表。仓主的开发者邀请已到达，成员权限还未生效。仓主指派正式审查时返回 400，无法建立有效的推送前审批基线。 |
+| 推送重置审批 | **能** | 在机器人写的 PR #4 上，仓主通过代码审查与正式评审。两项均设为必需，机器人推送一版后，审查和评审均恢复为待处理，两项门禁和整体合并检查均变为 false。 |
 | 要求基于最新目标分支 | **能** | 设置 `merge_method=rebase_merge` 后，落后的 PR #1 从 `non_ff_passed=true` 变为 false，且 `conflict_passed=true`。把最新目标提交合入测试源分支后 `non_ff_passed` 恢复 true。[合并模式文档](https://docs.gitcode.com/docs/help/home/org_project/project_manage/project_settings/pr_settings/) |
 
 ### 平台原始输出摘录
@@ -64,14 +64,37 @@
 {"label":"GET v8 /actions/runs","http":200,"result":{"runs":[]}}
 ```
 
+### 机器人权限与推送后重置审批
+
+机器人接受邀请成为测试仓开发者后，能给 PR #3 的提交写状态，平台返回 201。这个角色在没有保护规则的目标分支上也具备合并权限。仅允许仓主合并 `s4/base` 后，机器人查到合并权限为 false，仓主仍能合并。临时规则验证后删除，保护规则列表读回为空。[分支保护规则 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-branches-setting-new/)
+
+```jsonl
+{"label":"POST v5 /statuses/be3b4f5f31bdb51a49a6fd587a6861651a1234ec","http":201,"result":{"id":8246049,"name":"dsh-review-s4-role-probe","status":"success","ref":"s4/actions-pr","sha":"be3b4f5f31bdb51a49a6fd587a6861651a1234ec"}}
+{"label":"GET v5 /pulls/3","http":200,"result":{"actor":"tokenstest-bot","target":"s4/base","has_merge_permission":true,"can_merge_check":true}}
+{"label":"GET v5 /branches/s4%2Fbase","http":200,"result":{"name":"s4/base","protected":true}}
+{"label":"GET v5 /pulls/3","http":200,"result":{"actor":"tokenstest-bot","target":"s4/base","has_merge_permission":false,"can_merge_check":false}}
+{"label":"GET v5 /pulls/3","http":200,"result":{"actor":"Inori-KJT","target":"s4/base","has_merge_permission":true,"can_merge_check":true}}
+{"label":"GET v5 /protect_branches","http":200,"result":[]}
+```
+
+[PR #4](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/4) 由机器人创建。仓主用公开 API 完成代码审查，用网页完成正式评审。两项在 PR 详情中独立记录。把两项必需人数均设为 1 后读回初始绿灯。机器人向同一源分支推送下一版，等详情刷新到新 head 后连续三次读到一致结果。两条旧审批均已撤回，平台的合并检查为 false。实验后恢复两项的原始人数 0。[处理审查 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-review/) [PR 门禁字段](https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pulls-number/)
+
+```jsonl
+{"label":"POST v5 /pulls/4/review","http":204,"result":{}}
+{"label":"PUT v5 /pull_request_settings","http":200,"result":{"approval_required_reviewers":1,"approval_required_approvers":1}}
+{"label":"approval before robot push","head":"4cd0f21ca5ad33a897259a8b40c1bc542db6a9c9","base":"c82412bc5438fad43f7fb0fd5be2b650df36f72d","author":"tokenstest-bot","formal":{"login":"Inori-KJT","accept":true,"accept_status":"approved"},"audit":{"login":"Inori-KJT","accept":true},"review_gate":true,"audit_gate":true,"can_merge":true}
+{"label":"git push","refs":{"s4/approval-bot":"19779bbf2a14fcffdae4c64105164e80da73a66f"},"actor":"tokenstest-bot"}
+{"label":"approval after robot push","head":"19779bbf2a14fcffdae4c64105164e80da73a66f","base":"c82412bc5438fad43f7fb0fd5be2b650df36f72d","author":"tokenstest-bot","formal":{"login":"Inori-KJT","accept":false,"accept_status":"pending"},"audit":{"login":"Inori-KJT","accept":false},"review_gate":false,"audit_gate":false,"can_merge":false}
+{"label":"GET v5 /pull_request_settings","http":200,"result":{"approval_required_reviewers":0,"approval_required_approvers":0}}
+```
+
 ## 没做的和原因
 
-- 推送重置审批仍缺有效的审批前置状态。开发者邀请已发送且机器人通知显示收到。用 PAT 访问邀请入口只返回 HTML，成员权限未改变。[成员邀请流程](https://docs.gitcode.com/docs/help/home/org_project/project_manage/permission_management/project_member_management/)
-- 低权限机器人能写评论和处理自己的讨论。向独立测试 head 写外部状态时返回 403。仓主验证了状态 API，具有推送权限的机器人能否发布状态仍待成员邀请生效后实测。
-- 未使用 DeepSeek，未推送 dsh-review 产品仓。S4 尚未打完成标签，S5 未开始。
+- 低权限机器人能写评论和处理自己的讨论，向独立测试 head 写外部状态时返回 403。此仓暂未找到同时提供状态写权限且移除仓库通用合并权限的内置角色，实测可用分支保护阻止机器人合并。
+- 未使用 DeepSeek，未推送 dsh-review 产品仓，S5 未开始。
 - 测试后已实测恢复原合并模式 `merge`，流水线和讨论门禁开关为 false，临时 webhook 列表为空。测试 PR、评论和夹具提交保留作为证据。
 
 ## 发现的问题与需要人决定的事
 
-- 用户回来后，用 `tokenstest-bot` 登录网页，接受这个测试仓的开发者邀请。再建立正式审批，推送新 head，比较审批字段和 PR 门禁。已有 PAT 若已过期，需要用同一隐藏输入命令续期。
 - 实测中其他名字的成功状态也可让通用门禁变绿。S5 应按仓库、PR、base 和当前 head 查询 dsh-review 自身结论。若采用 GitCode 的通用门禁，还要确认发布权限与其他作业状态如何影响合并。
+- 接入时可保留平台的人工审批重置，再对新版检查 dsh-review 自身结论。正式评审与代码审查在 GitCode 详情中是两个字段。
