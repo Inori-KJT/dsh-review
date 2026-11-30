@@ -140,8 +140,10 @@ test('发布响应丢失后按机器人作者和运行标记恢复，敏感发�
     assert.equal(calls.filter(call => call.method === 'POST').length, 2)
     assert.match(ourPosts[0]!.body, /Boundary error/)
     assert.match(ourPosts[1]!.body, /1 项需人工确认/)
+    const held = (await scheduler.inspect(runId)).findings.filter(finding => finding.status === 'held')
+    assert.equal(held.length, 1)
+    assert.ok(ourPosts[1]!.body.includes(`安全发现待核对（${held[0]!.fingerprint.slice(0, 12)}）`))
     assert.doesNotMatch(ourPosts.map(comment => comment.body).join('\n'), /Held security finding/)
-    assert.equal((await scheduler.inspect(runId)).findings.filter(finding => finding.status === 'held').length, 1)
   } finally {
     await store.close()
   }

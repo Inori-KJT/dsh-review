@@ -147,6 +147,8 @@ node scripts/check-review-gate.mjs "$REVIEW_ORIGIN" "$REPO" "$PR" "$BASE_SHA" "$
 
 脚本只在服务实时返回该仓库、PR 和两个提交的明确通过结论时退出 `0`。GitCode 个人测试仓的通用流水线检查会保留同一提交上的旧成功。启用平台强制阻断前，需要验证实际合并流程会强制读取当前结论。
 
+启用评论发布或门禁查询的实例需要独立的 `DSH_REVIEW_OPERATOR_TOKEN`。浏览器访问面板时用用户名 `operator` 和该凭据登录。通过本机连接或 SSH 隧道访问面板。把评审服务和可执行代码的 SuperAgent worker 放在不同系统账号或容器，由评审服务保管操作员凭据。CI 只持有查询凭据。
+
 **第六步，启动。**
 
 ```bash

@@ -10,6 +10,7 @@
  * /review/*-form 与 /review/ui 返回 HTML，供浏览器直接用。两者的业务逻辑是同一份。
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createHash, timingSafeEqual } from 'node:crypto'
 
 import type { Depth, PublishMode, Run, Verdict } from '../core/model.ts'
 import { reviewDisposition } from '../core/review-disposition.ts'
@@ -31,6 +32,8 @@ export interface HttpDeps {
   forge: ForgePort
   /** 凭当前版本查询结论的服务身份及仓库授权。 */
   gate?: GateAccess
+  /** 操作面板的独立凭据。启用发布或门禁时，插件配置要求提供。 */
+  operatorToken?: string
   modeForRepo?: (repo: string) => PublishMode
   /** 地图：仓库 → 本地克隆路径。 */
   repoPathFor: (repo: string) => string
@@ -85,6 +88,8 @@ export async function startServer(options: HttpServerOptions): Promise<StartedSe
 
 export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
   const now = deps.now ?? (() => Date.now())
+  const digest = (value: string) => createHash('sha256').update(value).digest()
+  const operatorDigest = deps.operatorToken ? digest(`operator:${deps.operatorToken}`) : undefined
 
   return async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const method = request.method ?? 'GET'
@@ -118,6 +123,16 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
       if (method === 'GET' && path === '/review/api/health') {
         respondJson(response, 200, { ok: true, at: new Date(now()).toISOString() })
         return
+      }
+
+      if (operatorDigest) {
+        const basic = /^Basic ([A-Za-z0-9+/]+={0,2})$/i.exec(request.headers.authorization ?? '')?.[1]
+        if (!basic || !timingSafeEqual(digest(Buffer.from(basic, 'base64').toString('utf8')), operatorDigest)) {
+          response.setHeader('WWW-Authenticate', 'Basic realm="dsh-review operator", charset="UTF-8"')
+          respondJson(response, 401, { error: 'operator_unauthorized' })
+          return
+        }
+        response.setHeader('Cache-Control', 'no-store')
       }
 
       // ---------- 面板首页 ----------

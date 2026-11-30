@@ -1,6 +1,6 @@
 # S6 测试仓端到端验收记录
 
-**进度。** 已在 GitCode 测试仓跑完人类作者角色的合成场景。SuperAgent 实际接单和开 PR、人工参与验收及平台强制阻断仍待验证。
+**进度。** 已在 GitCode 测试仓跑完人类作者角色的合成场景。补齐了可公开的待确认项摘要及独立的面板权限。机器人三轮上限和人工接手已通过本地回放。SuperAgent 实际接单和开 PR、人工参与验收及平台强制阻断仍待验证。
 
 ## 人类作者角色的真实 GitCode 回放
 
@@ -24,7 +24,17 @@
 
 ## 复核结果与待验收项
 
-- `npm test` 通过 208 项。导师版 SuperAgent 在独立环境用 `vitest run tests/pr-workflow.spec.ts tests/github-read.spec.ts tests/github-pr-verify.spec.ts` 复核了 39 项，这些测试使用平台替身。
-- 已在真实平台验证旧版结论拒绝、服务停机拒绝、待人工确认项摘要、面板裁决、机器人无权合并和指定人合并。被扣下的发现目前在 PR 上只显示数量，详情需在评审面板看。
-- SuperAgent 端到端要由真实 worker 接单、开 PR、推送修复，达到三轮上限后由人继续处理。现有测试证明了轮次规则，尚需验证真实工单和推送来源。人工验收应由实际操作员独立完成审批和裁决。
+- `npm test` 通过 209 项。两个 TypeScript 配置均通过。导师版 SuperAgent 在独立环境用 `vitest run tests/pr-workflow.spec.ts tests/github-read.spec.ts tests/github-pr-verify.spec.ts` 复核了 39 项，这些测试使用平台替身。
+- 已在真实平台验证旧版结论拒绝、服务停机拒绝、待人工确认项摘要、面板裁决、机器人无权合并和指定人合并。PR #7 使用当时的旧摘要。本地发布回放确认新摘要逐条显示待确认的类型和编号，面板可用相同编号查找，敏感详情留在面板。
+- 启用评论或门禁的实例要求独立的面板操作员凭据。回环 HTTP 实测含权限验证，CI 查询凭据无法作为操作员裁决。可执行任意代码的 worker 需要独立的系统账号或容器，以保护评审服务的凭据。
+- SuperAgent 端到端要由真实 worker 接单、开 PR、推送修复。本地回放使用真实 Git、轮询器、SQLite 和 HTTP 门禁，替身平台显式给出机器人推送来源。第三轮仍有缺陷时转人工，第四次机器人提交不会调用模型，人提交修复后可以通过门禁。正式联调还需验证真实工单和推送来源。容器已有 DSH `0.2.2-alpha.3` 和 SuperAgent 快照。仓主缓存存在，`tokenstest-bot` 的 GitCode 授权缓存已失效，真实机器人链路待此身份恢复。人工验收仍需实际操作员独立完成审批和裁决。
 - 本次验证指定人员遵循实时检查后手动合并。S5 报告中「GitCode 合并入口强制使用当前结论」仍待验收，S6 暂缓完成标签。本轮提交保留在本地，未使用付费模型。
+
+补齐后的本地回放选定输出如下。
+
+```jsonl
+{"startMissingOperator":"rejected","startIdenticalCredentials":"rejected","anonymousPanel":401,"operatorPanel":200,"ciBearerOnPanel":401}
+{"step":"bot","requested":3,"recorded":3,"status":"done","conclusion":"needs_human","allowed":false}
+{"step":"bot","requested":4,"recorded":3,"status":"needs_human","conclusion":"needs_human","allowed":false}
+{"step":"human","afterFix":"pass","reopened":true,"manualAttempt":2,"writes":0}
+```

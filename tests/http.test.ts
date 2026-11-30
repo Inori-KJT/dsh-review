@@ -16,6 +16,7 @@ import { SqliteStore } from '../src/adapters/sqlite-store.ts'
 import { stageTable } from '../src/stages/index.ts'
 import { FakeVcs, FakeAgentRunner, sampleDiff, sampleFinding } from '../src/adapters/fakes.ts'
 import type { ForgePort, PullDetail } from '../src/core/ports.ts'
+import type { GateAccess } from '../src/app/gate.ts'
 
 const REPO = 'TokensService/demo'
 const BASE = 'aaa111'
@@ -45,7 +46,7 @@ interface Ctx {
   close: () => Promise<void>
 }
 
-async function setup(options: { runPipeline?: boolean } = {}): Promise<Ctx> {
+async function setup(options: { operatorToken?: string; gate?: GateAccess } = {}): Promise<Ctx> {
   const path = join(mkdtempSync(join(tmpdir(), 't7-')), 'state.db')
   const store = new SqliteStore(path)
   const forge = new StubForge()
@@ -54,6 +55,7 @@ async function setup(options: { runPipeline?: boolean } = {}): Promise<Ctx> {
   const scheduler = new Scheduler({ store, deps: { vcs, forge, agents }, table: stageTable })
   const server = await startServer({
     store, scheduler, forge,
+    ...options,
     repoPathFor: () => '/tmp/demo',
     port: 0,
   })
@@ -137,6 +139,39 @@ test('跨源 POST 被拒', async () => {
     assert.equal(response.status, 403)
     const body = await response.json() as { error: string }
     assert.match(body.error, /跨源/)
+  } finally { await ctx.close() }
+})
+
+test('门禁凭据无法冒充操作员读取面板或裁决', async () => {
+  const operatorToken = 'test-local-operator'
+  const gateToken = 'test-read-only-ci'
+  const ctx = await setup({ operatorToken, gate: { token: gateToken, repositories: new Set([REPO]) } })
+  const auth = 'Basic ' + Buffer.from(`operator:${operatorToken}`).toString('base64')
+  const gateQuery = new URLSearchParams({ repo: REPO, pr: '7', base: 'a'.repeat(40), head: 'b'.repeat(40) })
+  try {
+    const { runId } = await ctx.scheduler.submit({ repo: REPO, pr: 7, repoPath: '/tmp/demo', baseSha: BASE, headSha: HEAD })
+    await ctx.scheduler.start(runId)
+    const [finding] = await ctx.store.listFindings(runId)
+    assert.ok(finding)
+    const endpoint = `${ctx.base}/review/api/findings/${encodeURIComponent(finding.id)}/feedback`
+    const send = (authorization: string) => fetch(endpoint, {
+      method: 'POST', headers: { authorization, 'content-type': 'application/json' },
+      body: JSON.stringify({ verdict: 'intended', note: '由操作员确认测试夹具行为' }),
+    })
+    const forbidden = await send(`Bearer ${gateToken}`)
+    assert.equal(forbidden.status, 401)
+    assert.match(forbidden.headers.get('www-authenticate') ?? '', /^Basic/)
+    assert.equal((await send('Basic ' + Buffer.from(`operator:${gateToken}`).toString('base64'))).status, 401)
+    assert.deepEqual(await ctx.store.listFeedback(finding.id), [])
+    assert.equal((await fetch(ctx.server.url)).status, 401)
+    assert.equal((await fetch(ctx.server.url, { headers: { authorization: auth } })).status, 200)
+    assert.equal((await fetch(`${ctx.base}/review/api/health`)).status, 200)
+    const gateUrl = `${ctx.base}/review/api/gate?${gateQuery}`
+    assert.equal((await fetch(gateUrl, { headers: { authorization: auth } })).status, 401)
+    assert.equal((await fetch(gateUrl, { headers: { authorization: `Bearer ${gateToken}` } })).status, 409)
+    const adjudicated = await send(auth)
+    assert.equal(adjudicated.status, 200)
+    assert.equal((await ctx.store.listFeedback(finding.id))[0]?.actorType, 'human')
   } finally { await ctx.close() }
 })
 

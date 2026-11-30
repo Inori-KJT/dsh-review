@@ -91,6 +91,11 @@ export async function apply(ctx: {
     throw new Error('dsh-review commentRepos 必须同时位于 repos 和 writableRepos')
   }
   const commented = new Set(config.commentRepos ?? [])
+  const operatorToken = process.env.DSH_REVIEW_OPERATOR_TOKEN
+  if ((gate || commented.size > 0) && !operatorToken) {
+    throw new Error('启用门禁或评论发布时需要 DSH_REVIEW_OPERATOR_TOKEN')
+  }
+  if (operatorToken && operatorToken === gateToken) throw new Error('面板与门禁需使用不同的凭据')
   const modeForRepo = (repo: string): PublishMode => commented.has(repo) ? 'comment' : 'record'
 
   probe('building deps')
@@ -113,6 +118,7 @@ export async function apply(ctx: {
     scheduler: deps.scheduler,
     forge: deps.forge,
     gate,
+    operatorToken,
     modeForRepo,
     repoPathFor: repo => config.repos[repo] ?? '',
     port: config.port ?? 3087,

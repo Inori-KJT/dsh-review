@@ -9,7 +9,7 @@ import type { PipelineState, StageFn } from '../core/run.ts'
 import { sanitize } from '../core/sanitize.ts'
 import type { Finding } from '../core/model.ts'
 import { reviewDisposition } from '../core/review-disposition.ts'
-import { inlineDeliveryMarker } from '../core/review-comment.ts'
+import { heldFindingLabel, inlineDeliveryMarker } from '../core/review-comment.ts'
 import { reviewIntent, sameReviewIntent } from '../core/review-intent.ts'
 
 export { inlineBody } from '../core/review-comment.ts'
@@ -97,11 +97,11 @@ export const publish: StageFn = async (state, deps) => {
     alreadySent.add(delivery)
   }
   if (!await current()) return stale
-  const held = state.findings.filter(finding => finding.status === 'held').length
+  const held = state.findings.filter(finding => finding.status === 'held')
   const body = [
     summaryBody(announced).replace(/<!--/g, '&lt;!--'),
     `评审提交 ${headSha.slice(0, 12)}，目标提交 ${baseSha.slice(0, 12)}。`,
-    held ? `${held} 项需人工确认，详见评审面板。` : '',
+    held.length ? [`${held.length} 项需人工确认，详见评审面板。`, ...held.map(finding => `- ${heldFindingLabel(finding)}`)].join('\n') : '',
     state.overflow || state.skippedPaths.length ? '本轮评审存在未覆盖范围，详见评审面板。' : '',
     state.intent?.hasAcceptanceCriteria ? '' : '缺少可用的验收条件，需求达成情况待确认。',
   ].filter(Boolean).join('\n\n')

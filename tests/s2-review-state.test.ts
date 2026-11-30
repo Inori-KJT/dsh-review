@@ -9,6 +9,8 @@ import { FakeAgentRunner, FakeForge, FakeVcs, sampleDiff, sampleFinding } from '
 import { GitCli } from '../src/adapters/git-cli.ts'
 import { SqliteStore } from '../src/adapters/sqlite-store.ts'
 import { Scheduler } from '../src/app/scheduler.ts'
+import { startServer } from '../src/app/http.ts'
+import { PollingTrigger } from '../src/app/trigger.ts'
 import type { ReviewTrigger } from '../src/core/model.ts'
 import type { AgentRunner, AgentRunnerRequest, AgentRunnerResult, PullDetail, SubmittedVerdict } from '../src/core/ports.ts'
 import { stageTable } from '../src/stages/index.ts'
@@ -40,6 +42,7 @@ function fixture(t: TestContext) {
   const baseSha = commit('base', correct)
   const details: Record<number, PullDetail> = {}
   const forge = new FakeForge({ details })
+  forge.listPulls = async () => Object.values(details)
   const store = new SqliteStore(join(repoPath, '.review-state.db'))
   t.after(() => store.close())
   // Keep the review database and its WAL outside fixture commits.
@@ -57,18 +60,37 @@ function fixture(t: TestContext) {
     },
   })
   const scheduler = new Scheduler({ store, table: stageTable, deps: { forge, vcs: new GitCli(), agents: decisions } })
-  async function submit(headSha: string, trigger: ReviewTrigger, rerun = false) {
+  function updatePull(headSha: string, changeSource?: PullDetail['changeSource']) {
     details[7] = {
       number: 7, baseSha, headSha, author: 'fixture', title: 'Preserve fee calculations',
-      description: 'Preserve the direction of the fee and documented rounding.', updatedAt: new Date().toISOString(),
+      description: '## Acceptance Criteria\n- Preserve the direction of the fee and documented rounding.',
+      updatedAt: new Date().toISOString(), changeSource,
     }
+  }
+  async function submit(headSha: string, trigger: ReviewTrigger, rerun = false) {
+    updatePull(headSha)
     return scheduler.submit({ repo, pr: 7, baseSha, headSha, repoPath, trigger, rerun })
   }
-  return { store, scheduler, commit, submit, baseSha, correct, broken, decisions, forge }
+  return { store, scheduler, commit, submit, updatePull, repoPath, baseSha, correct, broken, decisions, forge }
 }
 
 test('S2 真实提交：旧版本替换、独立裁决、三轮上限、人推送修复、复现和人工重审', async t => {
   const f = fixture(t)
+  const gate = { token: 's6-fixture-gate', repositories: new Set([repo]) }
+  const server = await startServer({ store: f.store, scheduler: f.scheduler, forge: f.forge, gate,
+    repoPathFor: () => f.repoPath, port: 0 })
+  t.after(() => server.close())
+  const readGate = async (headSha: string) => {
+    const query = new URLSearchParams({ repo, pr: '7', base: f.baseSha, head: headSha })
+    const response = await fetch(new URL('/review/api/gate?' + query, server.url), {
+      headers: { authorization: `Bearer ${gate.token}` },
+    })
+    const body = await response.json() as { conclusion?: string; allowed: boolean; error?: string }
+    return { http: response.status, ...body }
+  }
+  const trigger = new PollingTrigger({ forge: f.forge, submit: request => f.scheduler.submit(request),
+    currentRun: (repository, pr) => f.store.currentRun(repository, pr), repoPathFor: () => f.repoPath,
+    targets: [{ repo }], start: id => f.scheduler.start(id) })
   const firstHead = f.commit('introduce defects', f.broken)
   const first = await f.submit(firstHead, 'pr_opened')
   assert.equal(await f.scheduler.conclusion(repo, 7, f.baseSha, firstHead), 'missing')
@@ -93,9 +115,15 @@ test('S2 真实提交：旧版本替换、独立裁决、三轮上限、人推�
   let lastId = first.runId
   for (let round = 1; round <= 4; round += 1) {
     const head = f.commit(`bot change ${round}`)
-    const result = await f.submit(head, 'bot_fix_push')
-    await f.scheduler.start(result.runId)
-    const run = (await f.store.getRun(result.runId))!
+    f.updatePull(head, 'bot_fix_push')
+    const calls = f.decisions.calls.length
+    const outcome = await trigger.pollOnce()
+    assert.equal(outcome.submitted.length, 1)
+    const run = (await f.store.currentRun(repo, 7))!
+    if (round === 4) {
+      assert.equal(run.stopReason, 'repair_limit')
+      assert.equal(f.decisions.calls.length, calls)
+    }
     const prior = (await f.store.getRun(lastId))!
     assert.equal(prior.status, 'superseded')
     assert.equal(prior.supersededBy, run.id)
@@ -104,16 +132,23 @@ test('S2 真实提交：旧版本替换、独立裁决、三轮上限、人推�
     assert.equal(run.status, round === 4 ? 'needs_human' : 'done')
     const conclusion = await f.scheduler.conclusion(repo, 7, f.baseSha, head)
     assert.equal(conclusion, round >= 3 ? 'needs_human' : 'needs_fix')
-    t.diagnostic(JSON.stringify({ step: 'bot', requested: round, recorded: run.round, status: run.status, conclusion }))
+    const checked = await readGate(head)
+    assert.equal(checked.conclusion, conclusion)
+    assert.equal(checked.allowed, false)
+    assert.equal((await readGate(prior.headSha)).http, 409)
+    t.diagnostic(JSON.stringify({ step: 'bot', requested: round, recorded: run.round, status: run.status, conclusion, allowed: checked.allowed }))
     lastId = run.id
   }
 
   const humanHead = f.commit('human fixes fee', f.correct)
-  const changed = await f.submit(humanHead, 'human_push')
-  await f.scheduler.start(changed.runId)
+  f.updatePull(humanHead)
+  const takeover = await trigger.pollOnce()
+  assert.equal(takeover.submitted.length, 1)
+  const changed = takeover.submitted[0]!
   const resolved = (await f.store.listFindings(changed.runId)).find(item => item.status === 'resolved')!
   assert.equal(resolved.fingerprint, a.fingerprint)
   assert.equal(await f.scheduler.conclusion(repo, 7, f.baseSha, humanHead), 'pass')
+  assert.equal((await readGate(humanHead)).allowed, true)
   const revivedHead = f.commit('human reintroduces fee error', f.broken)
   const revived = await f.submit(revivedHead, 'human_push')
   await f.scheduler.start(revived.runId)

@@ -9,6 +9,7 @@
 import type { Finding, Run, StageExec, Vote } from '../core/model.ts'
 import { reviewDisposition } from '../core/review-disposition.ts'
 import { reviewConclusion } from '../core/review-state.ts'
+import { heldFindingLabel } from '../core/review-comment.ts'
 
 export interface RunRow {
   run: Run
@@ -202,7 +203,7 @@ function findingRow(finding: Finding, data: RunDetailData): string {
     : []
   return `<tr>
   <td class="loc">${escapeHtml(finding.defectLocation.path)}:${finding.defectLocation.startLine}</td>
-  <td>${escapeHtml(finding.title)}<br><span class="tag">${escapeHtml(finding.severity)}</span> <span class="tag">${escapeHtml(finding.category)}</span></td>
+  <td>${escapeHtml(finding.title)}<br><span class="tag">${escapeHtml(finding.severity)}</span> <span class="tag">${escapeHtml(finding.category)}</span>${finding.status === 'held' ? `<br><span class="meta">${escapeHtml(heldFindingLabel(finding))}</span>` : ''}</td>
   <td class="why">触发：${escapeHtml(finding.trigger)}<br>结果：${escapeHtml(finding.outcome)}</td>
   <td>${stands} 成 / ${rejected} 否${votes.some(vote => vote.reproducesOnBase === 'yes') ? '<br><span class="tag">base 上复现</span>' : ''}</td>
   <td><span class="tag${finding.status === 'held' ? ' held' : ''}">${escapeHtml(finding.status)}</span>${disposition ? ` <span class="tag">${disposition === 'blocking' ? '达到阻断阈值' : '仅建议'}</span>` : ''}${feedback.length ? `<br><span class="meta">${escapeHtml(feedback.join(' / '))}</span>` : ''}</td>
