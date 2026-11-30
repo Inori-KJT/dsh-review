@@ -1,6 +1,6 @@
 # S4 GitCode 平台实验报告
 
-**进度**：公开读取已验证。测试提交和流水线夹具在本地就绪，等待 GitCode 写入身份。
+**进度**：公开读取和机器人鉴权已验证。GitCode 拒绝机器人初始化分支和读取保护规则，等待具有该仓写入权限的身份。
 
 ## 做了什么
 
@@ -31,13 +31,24 @@
 401 /api/v5/repos/Inori-KJT/Review-Test-for-Codex-on-ttdev/pull_request_settings
 ```
 
+以 `tokenstest-bot` 完成鉴权后，实际结果如下。推送前仓库没有分支，推送被拒绝后仍为空。
+
+```jsonl
+{"label":"GET v5 /","http":200,"result":{"full_name":"Inori-KJT/Review-Test-for-Codex-on-ttdev","default_branch":"main","private":false}}
+{"label":"GET v5 /pull_request_settings","http":200,"result":{"merge_method":"merge","only_allow_merge_if_pipeline_succeeds":false,"only_allow_merge_if_all_discussions_are_resolved":false}}
+{"label":"GET v5 /collaborators/self-permission","http":200,"result":{"repo":["fork"],"code":["download"],"issue":["create"],"note":["create"],"discussion":["create"]}}
+{"label":"GET v5 /protect_branches","http":403}
+{"label":"git push","result":"failed","details":"remote: <CH.00905403> You are not allowed to push code to this project. Request-id is I2JC4JxWAW."}
+{"label":"GET v5 /branches","http":200,"result":[]}
+```
+
 ## 没做的和原因
 
-容器尚无该仓的 GitCode PAT。七项能力均须在真实 PR 或测试分支上观察，当前只记录公开读取和文档证据。各项平台能力保持待验收，未打 `step-S4-done`。
+机器人 PAT 验证通过，仓库授予该身份的实际权限缺少代码推送和设置管理。七项能力均须在真实 PR 或测试分支上观察。各项平台能力保持待验收，未打 `step-S4-done`。
 
 | 能力 | 当前证据和剩余验证 |
 | --- | --- |
-| 自定义状态作为必需项 | 读合并设置返回 401。查验仓库实际可用的状态写入口，以及状态红、绿分别对合并造成的结果。[合并设置 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-pull-request-settings/) |
+| 自定义状态作为必需项 | 机器人可读取合并设置。返回字段包含流水线开关，待查验该仓是否支持自定义状态，以及状态红、绿的合并结果。[合并设置 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-pull-request-settings/) |
 | 流水线门禁 | 运行列表公开可读，目前为空。对同一 PR 的失败和修复版本关联运行 ID、head 和合并状态。[运行列表 API](https://docs.gitcode.com/docs/apis/get-api-v-8-repos-owner-repo-actions-runs/) |
 | 行内评论 | 文档支持文件路径和行号。待发布测试评论并读回行号、路径、head SHA。[行内评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/) |
 | 解决讨论 | 文档提供按 discussion ID 修改解决状态的接口。待验证写入并读回。[解决讨论 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-pulls-number-comments-discussions-id/) |
@@ -47,5 +58,5 @@
 
 ## 发现的问题与需要人决定的事
 
-- 用户已确认本次可在指定个人测试仓操作。还需提供通过隐藏输入读入的 GitCode 登录凭据。优先验证 `tokenstest-bot` 身份及推送权限，必要时用仓主 `Inori-KJT` 对管理员操作取证。
+- 用户已确认可在指定个人测试仓内操作。容器已收到 `tokenstest-bot` 的角色凭据，仓主 `Inori-KJT` 的短期凭据可继续通过同一隐藏输入命令接入。准备由仓主初始化分支和检查管理设置，机器人参与评论和评审。
 - 在 GitCode 中若某项需要独立评审身份或当前仓没有可用 Runner，记录具体权限、设置或平台提示，再据此安排验收。S4 测试不需要调用 DeepSeek。
