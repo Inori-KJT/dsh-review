@@ -1,6 +1,6 @@
 # S5 平台适配与门禁阶段报告
 
-**进度。** 本地已实现 GitCode 与 GitHub 的平台适配、受控评论发布，以及按代码和验收依据查询结论。S5 仍待远端验收。S3 的团队模型基线与上线底线仍待确认。
+**进度。** 本地已实现 GitCode 与 GitHub 的平台适配、受控评论发布，以及按代码和验收依据查询结论。真实 GitCode 已验证发布、查询及平台如何处理同一提交的旧状态。通用流水线门禁接受了旧状态，正式阻断待验收。S3 的团队模型基线与上线底线仍待确认。
 
 ## 做了什么
 
@@ -56,10 +56,31 @@
 {"platform":"github","writePaths":["/repos/fixture/project/pulls/7/comments","/repos/fixture/project/issues/7/comments","/repos/fixture/project/statuses/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"state":"failure"}
 ```
 
+### GitCode 实测同一提交的验收条件变更
+
+用全新的合成 PR #5 和两条 `s5/criteria-*` 分支测试。源代码使用 `>`，最初的验收条件要求拒绝恰好达到下限的输入。后来只改 PR 描述为「恰好达到下限应通过」。从编辑到合并请求发出前，源提交和目标提交均保持不变。插件连接真实 GitCode，使用真实 Git 和 SQLite，并通过本机 HTTP 查询门禁。以受控评审替身提供一条 Nit，单独验证平台能力。机器人发了一条行内评论和一条摘要。评论列表能读回 ID 和标记，单条详情能读回完整路径、行号和两个提交。[测试 PR #5](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/5)
+
+| 阶段 | dsh-review 查询 | GitCode 通用流水线门禁 |
+| --- | --- | --- |
+| 启用门禁，尚无外部检查结果 | 尚在评审 | `ci_state_passed=false`，`can_merge_check=false` |
+| 阶段测试发布 `ai-review=success` | `pass`，`allowed=true` | `ci_state_passed=true`，`can_merge_check=true` |
+| 只改描述的验收条件 | `needs_human`，`requirements_changed`，`allowed=false` | 多次查询持续得到 `ci_state_passed=true`，`can_merge_check=true` |
+| 仓主提交普通合并 | 合并请求发出前再次查询，仍返回 `allowed=false` | 返回 HTTP 200，合并提交已写入隔离目标分支 |
+
+真实返回的选定记录如下。合并显式使用 `force_merge=false`，只更新隔离目标分支。随后读回仓库原流水线设置，确认已恢复为 `false`。[GitCode 合并 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-pulls-number-merge/)
+
+```jsonl
+{"label": "GET v5 /pulls/comments/205366882", "http": 200, "result": {"id": 205366882, "position": {"base_sha": "bc80d3f8d178e3567fe9c08b07a5c0b6f2fa4d60", "start_sha": "bc80d3f8d178e3567fe9c08b07a5c0b6f2fa4d60", "head_sha": "fbb595591f2e8093d69ca299966513c7f8ce814b", "old_path": "s5-eligibility.cjs", "new_path": "s5-eligibility.cjs", "position_type": "text", "new_line": 2}}}
+{"label": "s5 dsh-review", "action": "gate-merge-attempt", "status": 200, "result": {"repo": "Inori-KJT/Review-Test-for-Codex-on-ttdev", "pr": 5, "base": "bc80d3f8d178e3567fe9c08b07a5c0b6f2fa4d60", "head": "fbb595591f2e8093d69ca299966513c7f8ce814b", "conclusion": "needs_human", "reason": "requirements_changed", "allowed": false}}
+{"label": "PUT v5 /pulls/5/merge", "http": 200, "result": {"merged": true, "sha": "ea97e8c651a0ed56d42be105d8eaefc485036230"}}
+{"label": "s5 synthetic merge verified", "pr": 5, "target": "s5/criteria-base-1796028091", "merge_sha": "ea97e8c651a0ed56d42be105d8eaefc485036230", "forced": false}
+{"label": "GET v5 /pull_request_settings", "http": 200, "result": {"only_allow_merge_if_pipeline_succeeds": false}}
+```
+
 ## 待验收与放行影响
 
-- **正式合并门禁。** 真实 GitCode 授权缓存已过期。本地接口会拒绝旧依据对应的绿灯。S4 实测中，其他名字的成功状态也可能让 GitCode 通用门禁变绿。需要在测试仓核对原生流水线能否强制消费当前结论，以及平台签收成功检查后，在同一提交上更新验收条件能否让这个早先的检查失效。GitCode 的公开接口按请求时的当前 PR 绑定行内评论，提交切换与发布之间的窗口仍待联调。[GitCode 评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/)
-- **平台适配。** 两套适配器已通过本地替身契约，真实 GitHub 写入及新版本 GitCode 发布尚未验证。GitHub 评论发布需要能从 `/user` 识别作者的凭据。生产端的分支保护、评审账号权限和门禁消费方尚未启用。
+- **正式合并门禁。** S4 验证其他名字的成功状态也可能让 GitCode 通用门禁变绿，S5 又证实同一提交的旧绿灯能通过普通合并。启用 `block` 前，需要在测试仓验证可信检查的来源和名称可以被强制要求，并验证合并时实际约束到当前的代码与验收条件。原生 Actions 的触发、必需检查配置及实际合并限制需要单独验收。[GitCode 流水线触发文档](https://docs.gitcode.com/en/docs/help/home/org_project/pipeline/writing-pipelines/configure-triggers/)
+- **平台适配。** 两套适配器已通过本地契约测试，新版 GitCode 发布已在 PR #5 验证。提交切换与发布之间的窗口仍待联调。GitHub 写入待远端验收，评论发布需要能从 `/user` 识别作者的凭据。生产端的分支保护、评审账号权限和门禁消费方尚未启用。[GitCode 评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/)
 - **需求依据。** 本轮验证 PR 写了可用的章节、评审看到的内容与当前内容相同。原始需求的权威来源、负责人确认和语义是否满足仍需团队场景验证。S6 建议用手工关联的工单跑通人写和 SuperAgent 写的 PR。S7 接入工单关联、按需订阅和补读，已有约定继续适用。
 - **完成条件。** S3 的团队样本与上线底线待确认。S5 暂缓完成标签。本轮沿用本地提交，未调用模型服务。
 
