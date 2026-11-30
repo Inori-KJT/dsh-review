@@ -28,6 +28,7 @@ export interface PollingTriggerOptions {
   targets: TriggerTarget[]
   depth?: Depth
   mode?: PublishMode
+  modeForRepo?: (repo: string) => PublishMode
   /**
    * 提交之后推进该运行。不给就只提交，运行会停在 queued。
    * 单独拆出来，是为了让"提交"与"推进"各自可测，也便于将来换成队列。
@@ -79,7 +80,7 @@ export class PollingTrigger {
           repoPath: this.options.repoPathFor(target.repo),
           since,
           depth: this.options.depth ?? 'standard',
-          mode: this.options.mode ?? 'record',
+          mode: this.options.modeForRepo?.(target.repo) ?? this.options.mode ?? 'record',
           reviewKind: 'bug',
           round,
           trigger: source,

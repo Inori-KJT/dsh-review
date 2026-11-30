@@ -11,13 +11,14 @@ import { appendFileSync, readFileSync } from 'node:fs'
 import { buildDeps, type CliDeps } from './app/cli.ts'
 import { startServer, type StartedServer } from './app/http.ts'
 import { PollingTrigger } from './app/trigger.ts'
-import type { Depth } from './core/model.ts'
+import type { Depth, PublishMode } from './core/model.ts'
 import type { SessionHost } from './adapters/dsh-agent-runner.ts'
 
 export const name = 'dsh-review'
 export const inject = ['sessionController', 'workspaceRegistry']
 
 export interface ReviewConfig {
+  platform?: 'gitcode' | 'github'
   /** 状态目录；插件在这里放 SQLite 与运行期文件。 */
   stateDir: string
   /** 面板端口。 */
@@ -26,6 +27,8 @@ export interface ReviewConfig {
   repos: Record<string, string>
   /** 允许发布的仓库，缺省为空。 */
   writableRepos?: string[]
+  /** 显式启用评审评论的仓库。其余仓库只记录。 */
+  commentRepos?: string[]
   /** 允许流水线读取结论的仓库。凭据从 DSH_REVIEW_GATE_TOKEN 读取。 */
   gateRepos?: string[]
   /** 只监听这些仓库；缺省为 repos 的全部键。 */
@@ -65,10 +68,6 @@ export async function apply(ctx: {
   }
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as ReviewConfig
   if (!config.stateDir) throw new Error('dsh-review 配置缺少 stateDir')
-  if (config.writableRepos !== undefined &&
-      (!Array.isArray(config.writableRepos) || config.writableRepos.some(repo => typeof repo !== 'string'))) {
-    throw new Error('dsh-review 配置 writableRepos 必须是字符串数组')
-  }
   const gateToken = process.env.DSH_REVIEW_GATE_TOKEN
   if (config.gateRepos !== undefined &&
       (!Array.isArray(config.gateRepos) ||
@@ -79,7 +78,20 @@ export async function apply(ctx: {
   const gate = config.gateRepos?.length && gateToken ? { token: gateToken, repositories: new Set(config.gateRepos) } : undefined
   probe('config loaded: ' + Object.keys(config).join(','))
 
-  if (config.tokenConfigPath) process.env.GITCODE_CONFIG = config.tokenConfigPath
+  if (config.platform !== undefined && config.platform !== 'gitcode' && config.platform !== 'github') {
+    throw new Error('dsh-review platform 必须是 gitcode 或 github')
+  }
+  if (config.writableRepos !== undefined && (!Array.isArray(config.writableRepos) ||
+      config.writableRepos.some(repo => typeof repo !== 'string' || !Object.hasOwn(config.repos, repo)))) {
+    throw new Error('dsh-review writableRepos 必须位于 repos')
+  }
+  const writable = new Set(config.writableRepos ?? [])
+  if (config.commentRepos !== undefined && (!Array.isArray(config.commentRepos) ||
+      config.commentRepos.some(repo => !writable.has(repo) || !Object.hasOwn(config.repos, repo)))) {
+    throw new Error('dsh-review commentRepos 必须同时位于 repos 和 writableRepos')
+  }
+  const commented = new Set(config.commentRepos ?? [])
+  const modeForRepo = (repo: string): PublishMode => commented.has(repo) ? 'comment' : 'record'
 
   probe('building deps')
   const deps: CliDeps = buildDeps({
@@ -88,7 +100,9 @@ export async function apply(ctx: {
       sessionController: ctx.sessionController, workspaceRegistry: ctx.workspaceRegistry, on: ctx.on?.bind(ctx),
     },
     repoPaths: config.repos,
-    writableRepos: config.writableRepos,
+    platform: config.platform,
+    tokenConfigPath: config.tokenConfigPath,
+    writableRepos: config.commentRepos,
     maxConcurrent: 2,
   })
   probe('deps built')
@@ -99,6 +113,7 @@ export async function apply(ctx: {
     scheduler: deps.scheduler,
     forge: deps.forge,
     gate,
+    modeForRepo,
     repoPathFor: repo => config.repos[repo] ?? '',
     port: config.port ?? 3087,
   })
@@ -113,6 +128,7 @@ export async function apply(ctx: {
     repoPathFor: repo => config.repos[repo] ?? '',
     targets,
     depth: config.depth ?? 'standard',
+    modeForRepo,
     start: runId => deps.scheduler.start(runId),
   })
 

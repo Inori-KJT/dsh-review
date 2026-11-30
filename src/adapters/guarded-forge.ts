@@ -1,6 +1,8 @@
 import type { Finding, PublishMode } from '../core/model.ts'
 import type { ForgePort } from '../core/ports.ts'
 import { GitCodeForge, type GitCodeOptions } from './gitcode-forge.ts'
+import { GitHubForge } from './github-forge.ts'
+import type { ForgeHttpOptions } from './forge-http.ts'
 
 export class WriteNotAllowed extends Error {
   constructor(repo: string, reason: string) {
@@ -21,12 +23,20 @@ export class GuardedForge implements ForgePort {
   }
 
   static gitCode(options: GitCodeOptions, writableRepos?: readonly string[]): GuardedForge {
-    return new GuardedForge(new GitCodeForge(options), writableRepos)
+    return new GuardedForge(new GitCodeForge({ ...options, writesEnabled: Boolean(writableRepos?.length) }), writableRepos)
+  }
+
+  static gitHub(options: ForgeHttpOptions, writableRepos?: readonly string[]): GuardedForge {
+    return new GuardedForge(new GitHubForge({ ...options, writesEnabled: Boolean(writableRepos?.length) }), writableRepos)
   }
 
   /** 每次运行单独绑定模式，避免并发运行共享可变的发布权限。 */
   forRun(mode: PublishMode): ForgePort {
     return new GuardedForge(this.#forge, this.#writableRepos, mode)
+  }
+
+  get capabilities() {
+    return this.#forge.capabilities
   }
 
   listPulls(query: Parameters<ForgePort['listPulls']>[0]) {
@@ -49,9 +59,13 @@ export class GuardedForge implements ForgePort {
     return this.#forge.listReplies(repo, pr, since)
   }
 
-  async postInline(repo: string, pr: number, finding: Finding): Promise<void> {
+  async publicationLogin(): Promise<string> {
+    return await this.#forge.publicationLogin?.() ?? ''
+  }
+
+  async postInline(repo: string, pr: number, finding: Finding, ...version: [base?: string]): Promise<void> {
     this.#assertWritable(repo)
-    await this.#forge.postInline(repo, pr, finding)
+    await this.#forge.postInline(repo, pr, finding, ...version)
   }
 
   async postSummary(repo: string, pr: number, body: string): Promise<void> {

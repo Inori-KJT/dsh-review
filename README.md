@@ -127,11 +127,19 @@ dsh plugin --profile review add "link:/opt/dsh-review"
 | `stateDir` | 是 | 数据库与运行期文件放这里。目录不存在会自己建 |
 | `port` | 否 | 面板端口，默认 3087。**不能与 `webserver.port` 相同**，那是 DSH 自己的面板 |
 | `repos` | 是 | 仓库名到本地克隆路径的映射 |
+| `platform` | 否 | 每个实例选 `gitcode` 或 `github`，默认 `gitcode`。GitHub 从 `GITHUB_TOKEN` 读取 API 凭据，私有仓库的 Git fetch 使用本地克隆的凭据配置 |
 | `targets` | 否 | 只监听这些仓库；不写就是 `repos` 的全部键 |
 | `pollSeconds` | 否 | 多久查一次有没有新提交，默认 60 |
 | `depth` | 否 | 评审深度，`quick`（1 个审查会话）或 `standard`（2 个） |
 | `tokenConfigPath` | 否 | 不写就要在环境变量里给 `GITCODE_TOKEN` |
+| `writableRepos` | 否 | 允许插件发布的仓库，默认为空 |
+| `commentRepos` | 否 | 在可写名单内明确开启行内评论和摘要的仓库，默认只记录 |
+| `gateRepos` | 否 | 允许持有 `DSH_REVIEW_GATE_TOKEN` 的 CI 查询评审结论的仓库 |
 | `resumeOnStart` | 否 | 重启后是否接着跑没跑完的活，默认是 |
+
+启用评审查询后，PR 描述可用 Markdown 二级标题 `## 验收条件` 或 `## Acceptance Criteria`，正文写能核对的行为，例如「金额恰好达到门槛时通过」。标题和完整描述必须在评审输入限额内。未提供可用验收条件时仍会评审代码，门禁查询会报告 `requirements_missing`。修改标题或描述后要人工发起重审，原通过结论会在门禁查询时失效。已保存的早期评审记录需要重审一次才能作为门禁依据。
+
+`GET /review/api/gate` 接收 `repo`、`pr`、`base` 和 `head`。消费方通过受控网络请求，且只在 `200` 响应的 `allowed` 为 `true` 时继续。该接口查的是当前证据，平台能否在同一提交的验收条件变化后撤销已成功的检查，要在启用强制合并门禁之前验收。
 
 **第六步，启动。**
 

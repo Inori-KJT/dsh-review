@@ -239,9 +239,9 @@ test('readMergeable 读两个字段', async () => {
 test('三个写方法在只读模式下一律抛 NotEnabled', async () => {
   const { impl } = fakeFetch([])
   const forge = new GitCodeForge({ token: 't', fetchImpl: impl })
-  await assert.rejects(() => forge.postInline(), NotEnabled)
-  await assert.rejects(() => forge.postSummary(), NotEnabled)
-  await assert.rejects(() => forge.setStatus(), NotEnabled)
+  await assert.rejects(() => forge.postInline('R/x', 312, {} as Parameters<GitCodeForge['postInline']>[2]), NotEnabled)
+  await assert.rejects(() => forge.postSummary('R/x', 312, 'summary'), NotEnabled)
+  await assert.rejects(() => forge.setStatus('R/x', PULL_JSON.head.sha, 'failed', 'test'), NotEnabled)
 })
 
 test('没有令牌时给出明确错误，而不是发出匿名请求', () => {

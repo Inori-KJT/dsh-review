@@ -31,6 +31,7 @@ export interface HttpDeps {
   forge: ForgePort
   /** 凭当前版本查询结论的服务身份及仓库授权。 */
   gate?: GateAccess
+  modeForRepo?: (repo: string) => PublishMode
   /** 地图：仓库 → 本地克隆路径。 */
   repoPathFor: (repo: string) => string
   /** 允许的 Host，默认只允许 127.0.0.1 与本机 hostname。 */
@@ -169,7 +170,7 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
         const repo = String(body.repo ?? '')
         const pr = Number(body.pr ?? 0)
         const depth = String(body.depth ?? 'standard') as Depth
-        const mode = 'record' as PublishMode
+        const mode = deps.modeForRepo?.(repo) ?? 'record'
         if (!repo || !Number.isFinite(pr) || pr <= 0) {
           respondJson(response, 400, { error: '需要 repo 与 pr' })
           return

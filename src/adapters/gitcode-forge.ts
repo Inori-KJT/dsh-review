@@ -1,8 +1,5 @@
 /**
- * GitCode 只读适配器。
- *
- * 只实现读取：列 PR、读 PR、读评论、读可合并状态。三个写方法一律抛 NotEnabled，
- * 因为 MVP 的发布模式是"只记录"，任何向平台写的内容都不许从这个类出去。
+ * GitCode 平台适配器。发布须由 GuardedForge 为已授权的运行启用。
  *
  * 认证用访问令牌，从 GITCODE_TOKEN 环境变量或 GITCODE_CONFIG 指向的 JSON 文件读。
  * 令牌通过 Authorization 请求头发送。
@@ -10,32 +7,21 @@
 import { readFileSync } from 'node:fs'
 
 import type {
-  CommentSummary, ForgePort, PullDetail, PullSummary,
+  CommentSummary, ForgeCapabilities, ForgePort, PullDetail, PullSummary,
 } from '../core/ports.ts'
+import type { Finding } from '../core/model.ts'
+import { inlineBody } from '../core/review-comment.ts'
+import { sanitize } from '../core/sanitize.ts'
+import { commitStatusPath, ForgeHttp, ForgeResponseError, pullPath, repoPath, type ForgeHttpOptions } from './forge-http.ts'
 
-export class NotEnabled extends Error {
-  constructor(what: string) {
-    super(`${what} 在只读模式下未启用`)
-    this.name = 'NotEnabled'
-  }
-}
-
-export interface GitCodeOptions {
-  /** API 根，默认 https://api.gitcode.com/api/v5 */
-  apiBase?: string
-  /** 直接给的令牌；不给则依次看 GITCODE_TOKEN 与 GITCODE_CONFIG。 */
-  token?: string
-  /** 每次请求的超时。 */
-  timeoutMs?: number
-  /** 注入用：测试替身。 */
-  fetchImpl?: typeof fetch
-}
+export { NotEnabled } from './forge-http.ts'
+export type GitCodeOptions = ForgeHttpOptions & { tokenConfigPath?: string }
 
 function readToken(options: GitCodeOptions): string {
   if (options.token) return options.token
   const fromEnv = process.env.GITCODE_TOKEN
   if (fromEnv) return fromEnv
-  const configPath = process.env.GITCODE_CONFIG
+  const configPath = options.tokenConfigPath ?? process.env.GITCODE_CONFIG
   if (!configPath) throw new Error('未提供 GitCode 令牌：设置 GITCODE_TOKEN 或 GITCODE_CONFIG')
   const raw = JSON.parse(readFileSync(configPath, 'utf8')) as { token?: string }
   if (!raw.token) throw new Error(`${configPath} 里没有 token 字段`)
@@ -43,102 +29,84 @@ function readToken(options: GitCodeOptions): string {
 }
 
 export class GitCodeForge implements ForgePort {
-  private readonly apiBase: string
-  private readonly token: string
-  private readonly timeoutMs: number
-  private readonly fetchImpl: typeof fetch
+  readonly capabilities: Readonly<ForgeCapabilities> = Object.freeze({
+    requiredCustomStatus: false, pipelineGate: true, inlineComments: true, resolveThreads: true,
+    webhookOnPush: true, approvalResetOnPush: true, requireUpToDate: true,
+  })
+  private readonly http: ForgeHttp
 
   constructor(options: GitCodeOptions = {}) {
-    this.apiBase = (options.apiBase ?? 'https://api.gitcode.com/api/v5').replace(/\/+$/, '')
-    this.token = readToken(options)
-    this.timeoutMs = options.timeoutMs ?? 20000
-    this.fetchImpl = options.fetchImpl ?? fetch
-  }
-
-  private async get<T>(path: string, query: Record<string, string | number> = {}): Promise<T> {
-    const url = new URL(`${this.apiBase}${path}`)
-    for (const [key, value] of Object.entries(query)) url.searchParams.set(key, String(value))
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs)
-    try {
-      const response = await this.fetchImpl(url, {
-        signal: controller.signal, redirect: 'error',
-        headers: { accept: 'application/json', authorization: `Bearer ${this.token}` },
-      })
-      if (!response.ok) {
-        throw new Error(`GitCode ${path} 返回 ${response.status}`)
-      }
-      return await response.json() as T
-    } finally {
-      clearTimeout(timer)
-    }
+    this.http = new ForgeHttp('GitCode', 'https://api.gitcode.com/api/v5', readToken(options), options)
   }
 
   async listPulls(query: { repo: string; state: 'open' | 'all'; updatedSince?: string }): Promise<PullSummary[]> {
-    const rows = await this.get<GitCodePull[]>(`/repos/${query.repo}/pulls`, {
-      state: query.state === 'open' ? 'open' : 'all',
-      per_page: 50,
+    const rows = await this.http.pages<GitCodePull>(`${repoPath(query.repo)}/pulls`, {
+      state: query.state, ...(query.updatedSince ? { since: query.updatedSince } : {}),
     })
     return rows.map(toSummary).filter(pull => pull.headSha.length > 0)
   }
 
   async getPull(repo: string, pr: number): Promise<PullDetail | undefined> {
     try {
-      const row = await this.get<GitCodePull>(`/repos/${repo}/pulls/${pr}`)
-      return { ...toSummary(row), title: row.title ?? '', description: row.body ?? '' }
+      const row = await this.http.get<GitCodePull>(pullPath(repo, pr))
+      return { ...toSummary(row), title: row.title ?? '', description: row.body ?? '', isOpen: row.state ? row.state === 'open' : undefined }
     } catch (error) {
-      if (String(error).includes('返回 404')) return undefined
+      if (error instanceof ForgeResponseError && error.status === 404) return undefined
       throw error
     }
   }
 
-  async listComments(repo: string, pr: number): Promise<CommentSummary[]> {
+  async listComments(repo: string, pr: number, since?: string): Promise<CommentSummary[]> {
+    let rows: GitCodeComment[]
     try {
-      const rows = await this.get<GitCodeComment[]>(`/repos/${repo}/pulls/${pr}/comments`, { per_page: 100 })
-      return rows.map(row => ({
-        id: String(row.id),
-        author: row.user?.login ?? row.user?.username ?? '',
-        body: row.body ?? '',
-        at: row.created_at ?? '',
-      }))
+      rows = await this.http.pages<GitCodeComment>(`${pullPath(repo, pr)}/comments`)
     } catch (error) {
-      // PR 评论接口在部分仓库不可用，退成议题评论；仍失败则视为无评论。
+      if (!(error instanceof ForgeResponseError) || error.status !== 404) throw error
       try {
-        const rows = await this.get<GitCodeComment[]>(`/repos/${repo}/issues/${pr}/comments`, { per_page: 100 })
-        return rows.map(row => ({
-          id: String(row.id),
-          author: row.user?.login ?? row.user?.username ?? '',
-          body: row.body ?? '',
-          at: row.created_at ?? '',
-        }))
-      } catch {
-        if (String(error).includes('返回 404')) return []
-        throw error
+        rows = await this.http.pages<GitCodeComment>(`${repoPath(repo)}/issues/${pr}/comments`)
+      } catch (fallbackError) {
+        if (fallbackError instanceof ForgeResponseError && fallbackError.status === 404) return []
+        throw fallbackError
       }
     }
+    return rows.filter(row => !since || Date.parse(row.updated_at ?? row.created_at ?? '') >= Date.parse(since))
+      .map(toComment)
   }
 
   async readMergeable(repo: string, pr: number): Promise<{ mergeable: boolean; conflictPassed: boolean }> {
-    const row = await this.get<GitCodePull>(`/repos/${repo}/pulls/${pr}`)
-    return { mergeable: row.mergeable !== false, conflictPassed: row.conflict_passed !== false }
+    const row = await this.http.get<GitCodePull>(pullPath(repo, pr))
+    return { mergeable: row.mergeable === true, conflictPassed: (row.mergeable_state?.conflict_passed ?? row.conflict_passed) === true }
   }
 
-  /* ---------- 以下三个是写操作，只读模式一律拒绝 ---------- */
-
-  async postInline(): Promise<void> {
-    throw new NotEnabled('行内评论')
+  async postInline(repo: string, pr: number, finding: Finding, base?: string): Promise<void> {
+    this.http.assertWritable()
+    const current = await this.getPull(repo, pr)
+    if (current?.headSha !== finding.headSha || current.isOpen === false || (base && current.baseSha !== base)) {
+      throw new Error('行内评论的 PR 版本已过期')
+    }
+    await this.http.post(`${pullPath(repo, pr)}/comments`, {
+      body: inlineBody(finding), path: finding.defectLocation.path,
+      position: finding.defectLocation.startLine, position_type: 'text',
+    })
   }
 
-  async postSummary(): Promise<void> {
-    throw new NotEnabled('摘要评论')
+  async postSummary(repo: string, pr: number, body: string): Promise<void> {
+    this.http.assertWritable()
+    await this.http.post(`${pullPath(repo, pr)}/comments`, { body: sanitize(body).text })
   }
 
-  async setStatus(): Promise<void> {
-    throw new NotEnabled('commit status')
+  async setStatus(repo: string, sha: string, state: 'pending' | 'success' | 'failed', description: string): Promise<void> {
+    this.http.assertWritable()
+    await this.http.post(commitStatusPath(repo, sha), { state, context: 'ai-review', description: sanitize(description).text.slice(0, 140) })
   }
 
-  async listReplies(): Promise<CommentSummary[]> {
-    return []
+  listReplies(repo: string, pr: number, since?: string): Promise<CommentSummary[]> {
+    return this.listComments(repo, pr, since)
+  }
+
+  async publicationLogin(): Promise<string> {
+    const user = await this.http.get<{ login?: string; username?: string }>('/user')
+    return user.login ?? user.username ?? ''
   }
 }
 
@@ -149,6 +117,7 @@ interface GitCodePull {
   state?: string
   mergeable?: boolean
   conflict_passed?: boolean
+  mergeable_state?: { conflict_passed?: boolean }
   head?: { sha?: string; ref?: string }
   base?: { sha?: string; ref?: string }
   user?: { login?: string; username?: string }
@@ -160,6 +129,17 @@ interface GitCodeComment {
   body?: string
   user?: { login?: string; username?: string }
   created_at?: string
+  updated_at?: string
+  position?: { new_path?: string; new_line?: number }
+}
+
+function toComment(row: GitCodeComment): CommentSummary {
+  const { new_path: path, new_line: line } = row.position ?? {}
+  return {
+    id: String(row.id), author: row.user?.login ?? row.user?.username ?? '', body: row.body ?? '',
+    at: row.updated_at ?? row.created_at ?? '',
+    ...(path && line ? { location: { path, startLine: line, endLine: line } } : {}),
+  }
 }
 
 function toSummary(row: GitCodePull): PullSummary {

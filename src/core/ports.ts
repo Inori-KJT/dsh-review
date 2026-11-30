@@ -10,13 +10,26 @@ import type {
 } from './model.ts'
 import type { FingerprintInput } from './fingerprint.ts'
 
-/** 代码托管平台。v1 实现 GitCode，预留 GitHub。 */
+export interface ForgeCapabilities {
+  requiredCustomStatus: boolean
+  pipelineGate: boolean
+  inlineComments: boolean
+  resolveThreads: boolean
+  webhookOnPush: boolean
+  approvalResetOnPush: boolean
+  requireUpToDate: boolean
+}
+
+/** 代码托管平台。能力需要在目标仓库配置后验证。 */
 export interface ForgePort {
+  readonly capabilities?: Readonly<ForgeCapabilities>
+  /** 发评审评论的凭据身份，用来在重试时核对已有评论作者。 */
+  publicationLogin?(): Promise<string>
   listPulls(query: { repo: string; state: 'open' | 'all'; updatedSince?: string }): Promise<PullSummary[]>
   getPull(repo: string, pr: number): Promise<PullDetail | undefined>
   listComments(repo: string, pr: number, since?: string): Promise<CommentSummary[]>
   /** 以下三个只允许在可写仓库和允许发布的运行中调用。 */
-  postInline(repo: string, pr: number, finding: Finding): Promise<void>
+  postInline(repo: string, pr: number, finding: Finding, base?: string): Promise<void>
   postSummary(repo: string, pr: number, body: string): Promise<void>
   setStatus(repo: string, sha: string, state: 'pending' | 'success' | 'failed', description: string): Promise<void>
   readMergeable(repo: string, pr: number): Promise<{ mergeable: boolean; conflictPassed: boolean }>
@@ -37,6 +50,7 @@ export interface PullSummary {
 export interface PullDetail extends PullSummary {
   title: string
   description: string
+  isOpen?: boolean
 }
 
 export interface CommentSummary {

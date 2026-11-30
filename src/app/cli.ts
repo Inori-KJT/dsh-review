@@ -33,6 +33,8 @@ export function buildDeps(input: {
   statePath: string
   sessionHost: ConstructorParameters<typeof DshAgentRunner>[0]
   gitcodeToken?: string
+  tokenConfigPath?: string
+  platform?: 'gitcode' | 'github'
   repoPaths: Record<string, string>
   writableRepos?: readonly string[]
   maxConcurrent?: number
@@ -44,12 +46,13 @@ export function buildDeps(input: {
   /** 回合数读取器，由宿主在 session/event 上统计后注入。 */
   turnCounter?: (sessionId: string) => number
 }): CliDeps {
-  const store = new SqliteStore(input.statePath)
   const vcs = new GitCli({ token: input.gitcodeToken })
   const writableRepos = input.writableRepos ?? []
   const forge = input.forge
     ? new GuardedForge(input.forge, writableRepos)
-    : GuardedForge.gitCode({ token: input.gitcodeToken }, writableRepos)
+    : input.platform === 'github' ? GuardedForge.gitHub({}, writableRepos)
+      : GuardedForge.gitCode({ token: input.gitcodeToken, tokenConfigPath: input.tokenConfigPath }, writableRepos)
+  const store = new SqliteStore(input.statePath)
   const runner = new DshAgentRunner(input.sessionHost, {
     finderPreset: 'dsh-review-finder',
     verifierPreset: 'dsh-review-verifier',

@@ -9,6 +9,10 @@ import type { PipelineState, StageFn } from '../core/run.ts'
 import { sanitize } from '../core/sanitize.ts'
 import type { Finding } from '../core/model.ts'
 import { reviewDisposition } from '../core/review-disposition.ts'
+import { inlineDeliveryMarker } from '../core/review-comment.ts'
+import { reviewIntent, sameReviewIntent } from '../core/review-intent.ts'
+
+export { inlineBody } from '../core/review-comment.ts'
 
 /** record 模式下任何写操作都必须抛这个，避免误发。 */
 export class NotEnabled extends Error {
@@ -33,8 +37,7 @@ export const gate: StageFn = async (state, _deps, preset) => {
   return undefined
 }
 
-/** 只记录模式的发布：把"本会发出的内容"整理好并写进库，不向平台发任何写请求。 */
-export const publish: StageFn = async (state) => {
+export const publish: StageFn = async (state, deps) => {
   const publishable = state.findings.filter(finding => finding.status === 'verified')
 
   for (const finding of publishable) {
@@ -47,7 +50,7 @@ export const publish: StageFn = async (state) => {
       continue
     }
     // 最后一道外泄检查。命中则扣下，不静默丢弃。
-    const combined = sanitize(`${finding.title}\n${finding.trigger}\n${finding.outcome}`)
+    const combined = sanitize(`${finding.defectLocation.path}\n${finding.title}\n${finding.trigger}\n${finding.outcome}`)
     if (!combined.clean) {
       finding.status = 'held'
       if (!state.gateWaiting.includes(finding.id)) state.gateWaiting.push(finding.id)
@@ -63,9 +66,46 @@ export const publish: StageFn = async (state) => {
     if (!finding.carriedFrom) state.published.push(finding)
   }
 
-  if (state.run.mode !== 'record') {
-    throw new NotEnabled(`${state.run.mode} 模式的发布`)
+  const { mode, pr, repo, headSha, baseSha } = state.run
+  if (mode === 'record' || !pr) return undefined
+  if (mode === 'block') throw new NotEnabled('平台强制门禁')
+  const current = async () => {
+    if (deps.signal?.aborted) return false
+    const pull = await deps.forge.getPull(repo, pr)
+    return !deps.signal?.aborted && pull?.number === pr && pull.headSha === headSha && pull.baseSha === baseSha &&
+      pull.isOpen !== false && sameReviewIntent(state.intent, reviewIntent(pull))
   }
+  const stale = 'PR 代码或验收依据已变化，等待重审'
+  if (!await current()) return stale
+  const login = (await deps.forge.publicationLogin?.())?.toLowerCase()
+  if (!login) throw new Error('无法确认评审账号，暂停发布')
+  const comments = (await deps.forge.listComments(repo, pr)).filter(comment => comment.author.toLowerCase() === login)
+  const marker = `<!-- dsh-review-run:${state.run.id} -->`
+  const alreadySent = new Set(comments.flatMap(comment => comment.body.trimEnd().split('\n').slice(-2)))
+  if (alreadySent.has(marker)) return undefined
+
+  const announced = state.findings.filter(finding => !finding.carriedFrom &&
+    (finding.status === 'shown' || finding.status === 'blocking'))
+  for (const finding of announced) {
+    const { path, startLine } = finding.defectLocation
+    const onDiff = state.diff?.hunks.some(hunk =>
+      hunk.path === path && startLine >= hunk.newStart && startLine < hunk.newStart + hunk.lines)
+    const delivery = inlineDeliveryMarker(finding)
+    if (deps.forge.capabilities?.inlineComments === false || !onDiff || alreadySent.has(delivery)) continue
+    if (!await current()) return stale
+    await deps.forge.postInline(repo, pr, finding, baseSha)
+    alreadySent.add(delivery)
+  }
+  if (!await current()) return stale
+  const held = state.findings.filter(finding => finding.status === 'held').length
+  const body = [
+    summaryBody(announced).replace(/<!--/g, '&lt;!--'),
+    `评审提交 ${headSha.slice(0, 12)}，目标提交 ${baseSha.slice(0, 12)}。`,
+    held ? `${held} 项需人工确认，详见评审面板。` : '',
+    state.overflow || state.skippedPaths.length ? '本轮评审存在未覆盖范围，详见评审面板。' : '',
+    state.intent?.hasAcceptanceCriteria ? '' : '缺少可用的验收条件，需求达成情况待确认。',
+  ].filter(Boolean).join('\n\n')
+  await deps.forge.postSummary(repo, pr, `${sanitize(body).text}\n\n${marker}`)
   return undefined
 }
 
@@ -81,11 +121,6 @@ export function summaryBody(findings: readonly Finding[]): string {
   const lines = findings.map(finding =>
     `- \`${finding.defectLocation.path}:${finding.defectLocation.startLine}\` ${finding.title}（触发：${finding.trigger}；结果：${finding.outcome}）`)
   return [head, '', ...lines].join('\n')
-}
-
-/** 行内评论的正文：嵌入隐藏指纹标记，使去重与轮次可以从 PR 上直接算出来。 */
-export function inlineBody(finding: Finding): string {
-  return `${finding.title}\n\n触发条件：${finding.trigger}\n错误结果：${finding.outcome}\n\n<!-- dsh-review:${finding.fingerprint} v${finding.fingerprintVersion} -->`
 }
 
 /**

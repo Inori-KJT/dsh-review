@@ -1,24 +1,25 @@
-# S5 门禁查询阶段报告
+# S5 平台适配与门禁阶段报告
 
-**进度**：已实现本机的只读门禁查询，尚未完成 S5。S3 的团队模型基线与上线底线仍待确认。
+**进度。** 本地已实现 GitCode 与 GitHub 的平台适配、受控评论发布，以及按代码和验收依据查询结论。S5 仍待远端验收。S3 的团队模型基线与上线底线仍待确认。
 
 ## 做了什么
 
-- `src/app/gate.ts` 和 `src/app/http.ts` 提供 `GET /review/api/gate`。请求指定仓库、PR 编号、目标提交和源提交，并使用独立的 Bearer 凭据。请求与平台当前版本不同、依赖异常或调用方没有仓库权限时拒绝放行。平台只用于确认版本，评审放行只取自调度器保存的记录。
+- `GET /review/api/gate` 要求调用方指定仓库、PR 编号、目标提交和源提交，并使用独立的 Bearer 凭据。查询前后核对代码与 PR 标题和描述，按内部审查记录得出结果。资格不足时给出 `requirements_missing`、`requirements_changed` 或 `requirements_unreviewed`。
 - `src/index.ts` 用已配置的 `gateRepos` 加上环境变量 `DSH_REVIEW_GATE_TOKEN` 显式启用查询。面板仍监听本机。门禁接口响应带 `Cache-Control: no-store`。启用查询不会自动启用远端门禁或评论发布。
-- `src/adapters/gitcode-forge.ts` 使用 S4 已实测的 GitCode API 域名和 Authorization 请求头。远端错误只保留受控路径与状态码。平台凭据不进入链接及响应。
-- `tests/s5-gate.test.ts` 新增授权、版本变化与故障覆盖。真实 Git 提交通过真实 HTTP 和 SQLite 回放。 `tests/trigger.test.ts` 验证 GitCode 读请求的凭据传输方式。
+- GitCode 和 GitHub 使用各自的摘要、行内评论与状态 API，提供平台能力声明。GitCode 记录为可接流水线，自定义命名状态能否独立设为必需项仍待实测。GitHub 支持配置必需状态和限定来源。两种平台的正式门禁都要验证是否能强制消费可信的当前结论。[GitCode 评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/) · [GitHub 评论 API](https://docs.github.com/en/rest/pulls/comments) · [GitHub 必需检查规则](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+- 只有同时位于 `writableRepos` 和 `commentRepos` 的仓库才发布评论。摘要标明审查的代码版本，扣下项仅公布数量。用评审账号与运行标记核对评论，已能在本地复现写入响应丢失后继续发布。当前发布模式为只记录或发评论。`block` 的平台联动待验收。
+- 验收条件暂时由 PR 中的 `## 验收条件` 或 `## Acceptance Criteria` 提供。代码评审照常跑。验收依据变化后，在同一代码版本上可由人重审。有新提交且验收依据变化时，重新核对完整改动。
 
 ## 测试结果
 
 | 命令 | 结果 |
 | --- | --- |
-| `npm test` | 195 项通过，0 项失败 |
-| `node --test --test-reporter=tap tests/s5-gate.test.ts` | 4 项通过，0 项失败 |
+| `npm test` | 207 项通过，0 项失败 |
+| `node --test --test-reporter=spec tests/s5-forge.test.ts tests/s5-gate.test.ts` | 10 项通过，0 项失败 |
 | `./node_modules/.bin/tsc --noEmit -p tsconfig.json` | 通过 |
 | `./node_modules/.bin/tsc --noEmit -p tsconfig.pure.json` | 通过 |
 | `git diff --check` | 通过 |
-| SuperAgent 快照的 `vitest run tests/pr-workflow.spec.ts tests/github-read.spec.ts tests/github-pr-verify.spec.ts` | 39 项通过，两套插件独立运行 |
+| 前轮 SuperAgent 快照的 `vitest run tests/pr-workflow.spec.ts tests/github-read.spec.ts tests/github-pr-verify.spec.ts` | 39 项通过，两套插件独立运行 |
 
 ## 真实运行
 
@@ -39,17 +40,28 @@
 {"http":409,"body":{"allowed":false,"error":"stale_version"}}
 ```
 
-## 没做的和原因
+### 本轮 Git 与 HTTP 回放
 
-- 本次只实现并验证 S5 可以独立跑通的门禁查询。GitCode 发布、GitHub 适配器、两平台契约测试及 CI 启用尚未验收。S3 的团队样本与上线底线待确认，S5 暂不打完成标签。
-- SuperAgent 原型的 PR 监听、机器人名单、工单绑定和修复任务投递在源码中存在。快照的 39 个现有测试使用替身验证原有行为，其中包括工作会话修复、复审和基于提交版本的签署。读取 dsh-review 的发现、绑定后的补读和双端端到端验收按 S7 推进。
-- 此轮未调用模型服务，也未修改或推送任何外部仓库。
+回放使用真实 Git 提交、本机 HTTP 与 SQLite。平台和模型使用替身。原始输出中与上下文有关的两个响应如下。
 
-## 发现的问题与需要人决定的事
+```jsonl
+{"http":200,"body":{"repo":"fixture/review","pr":1,"base":"1c39b89610dad60ab46ab91ea5e454aac84201d1","head":"a8bb3053b7b39ef44246048533de07a6ae45f980","conclusion":"needs_human","reason":"requirements_missing","allowed":false}}
+{"http":200,"body":{"repo":"fixture/review","pr":1,"base":"1c39b89610dad60ab46ab91ea5e454aac84201d1","head":"a8bb3053b7b39ef44246048533de07a6ae45f980","conclusion":"needs_human","reason":"requirements_changed","allowed":false}}
+```
 
-- 评论用于通知人和定位问题。SuperAgent 的修复输入需要来自授权接口，按仓库、PR 和当前版本查询。CI 使用独立的服务凭据读取这一版是否通过。人在 GitCode 审批，代码平台执行合并规则。
-- 推荐给 dsh-review 和 SuperAgent 分配不同的平台身份。测试中的 `tokenstest-bot` 为临时模拟身份。GitCode 实验表明，开发者角色可写状态，也可能合并未保护的分支。试运行时应明确保护目标分支和允许合并的人。
-- S4 实测，其他名字的成功状态也可让 GitCode 通用门禁变绿。正式上线前须验证平台能够强制消费可信的当前版本判定，并保持人用面板仍在受控网络内。
+同一提交人工重审后，`allowed` 恢复为 `true`。遗留记录缺评审输入时要求重审。在查询过程中替换验收依据，返回 409。平台写入契约的原始输出如下。
+
+```jsonl
+{"platform":"gitcode","writePaths":["/api/v5/repos/fixture/project/pulls/7/comments","/api/v5/repos/fixture/project/pulls/7/comments","/api/v5/repos/fixture/project/statuses/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"state":"failed"}
+{"platform":"github","writePaths":["/repos/fixture/project/pulls/7/comments","/repos/fixture/project/issues/7/comments","/repos/fixture/project/statuses/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],"state":"failure"}
+```
+
+## 待验收与放行影响
+
+- **正式合并门禁。** 真实 GitCode 授权缓存已过期。本地接口会拒绝旧依据对应的绿灯。S4 实测中，其他名字的成功状态也可能让 GitCode 通用门禁变绿。需要在测试仓核对原生流水线能否强制消费当前结论，以及平台签收成功检查后，在同一提交上更新验收条件能否让这个早先的检查失效。GitCode 的公开接口按请求时的当前 PR 绑定行内评论，提交切换与发布之间的窗口仍待联调。[GitCode 评论 API](https://docs.gitcode.com/docs/apis/post-api-v-5-repos-owner-repo-pulls-number-comments/)
+- **平台适配。** 两套适配器已通过本地替身契约，真实 GitHub 写入及新版本 GitCode 发布尚未验证。GitHub 评论发布需要能从 `/user` 识别作者的凭据。生产端的分支保护、评审账号权限和门禁消费方尚未启用。
+- **需求依据。** 本轮验证 PR 写了可用的章节、评审看到的内容与当前内容相同。原始需求的权威来源、负责人确认和语义是否满足仍需团队场景验证。S6 建议用手工关联的工单跑通人写和 SuperAgent 写的 PR。S7 接入工单关联、按需订阅和补读，已有约定继续适用。
+- **完成条件。** S3 的团队样本与上线底线待确认。S5 暂缓完成标签。本轮沿用本地提交，未调用模型服务。
 
 ### 需求上下文缺失或变更时的门禁缺口
 
@@ -59,8 +71,4 @@
 {"firstInput":{"title":"Update threshold","description":""},"beforeEdit":{"conclusion":"pass","allowed":true},"currentDescription":"Exact minimum must still pass.","sameCodeRunReused":true,"afterEdit":{"conclusion":"pass","allowed":true},"platformWrites":0}
 ```
 
-这次回放验证了门禁行为。零条发现由测试替身提供。当前门禁确认代码版本和该版本的审查状态，未判断是否拿到了验收依据，也未检查验收依据是否在同一代码版本上发生变化。
-
-**正式门禁待验收。** 建议 S5/S6 验证缺少必要验收依据时仍能报告代码层面的发现，并明确哪些要求待确认。还需用同一代码版本复现验收条件更新，确认平台实际合并所依赖的旧绿灯失效。试验应覆盖平台已缓存一次成功检查的情况。
-
-**S7 接入建议，待纳入设计。** 复用 SA 的工单关联与按需订阅思路。DR 的每条评审记录标明本次使用的需求来源、验收条件和相关历史证据，允许人写的 PR 直接关联 Issue 或由负责人确认。确认需求变更后沿用现有的人工重审入口。普通评论继续按总论第 5 节记作反馈。多 PR 合并候选的集成审查仍按原计划验收。
+这份历史输出来自修正前的回放。零条发现由测试替身提供。
