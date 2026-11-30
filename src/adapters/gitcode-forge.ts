@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs'
 
 import type {
-  CommentSummary, ForgeCapabilities, ForgePort, PullDetail, PullSummary,
+  CommentSummary, ForgeCapabilities, ForgePort, PullDetail, PullSummary, RepositoryPush,
 } from '../core/ports.ts'
 import type { Finding } from '../core/model.ts'
 import { inlineBody } from '../core/review-comment.ts'
@@ -54,6 +54,20 @@ export class GitCodeForge implements ForgePort {
       if (error instanceof ForgeResponseError && error.status === 404) return undefined
       throw error
     }
+  }
+
+  async listRecentPushes(repo: string): Promise<RepositoryPush[]> {
+    const response = await this.http.get<GitCodeEvent[] | { events?: GitCodeEvent[] }>(`${repoPath(repo)}/events`,
+      { filter: 'push', per_page: 100 })
+    const rows = Array.isArray(response) ? response : response?.events
+    if (!Array.isArray(rows)) throw new Error('GitCode 推送事件返回格式无效')
+    return rows.flatMap(row => {
+      const event = row.push_data
+      const actor = row.author_username ?? row.author?.username
+      if (event?.ref_type !== 'branch' || !['created', 'pushed'].includes(event.action ?? '') ||
+          !actor || !event.ref || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(event.commit_to ?? '')) return []
+      return [{ actor, branch: event.ref, headSha: event.commit_to! }]
+    })
   }
 
   async listComments(repo: string, pr: number, since?: string): Promise<CommentSummary[]> {
@@ -118,10 +132,16 @@ interface GitCodePull {
   mergeable?: boolean
   conflict_passed?: boolean
   mergeable_state?: { conflict_passed?: boolean }
-  head?: { sha?: string; ref?: string }
+  head?: { sha?: string; ref?: string; repo?: { full_name?: string } }
   base?: { sha?: string; ref?: string }
   user?: { login?: string; username?: string }
   updated_at?: string
+}
+
+interface GitCodeEvent {
+  author_username?: string
+  author?: { username?: string }
+  push_data?: { action?: string; commit_to?: string; ref?: string; ref_type?: string }
 }
 
 interface GitCodeComment {
@@ -149,5 +169,7 @@ function toSummary(row: GitCodePull): PullSummary {
     baseSha: row.base?.sha ?? '',
     author: row.user?.login ?? row.user?.username ?? '',
     updatedAt: row.updated_at ?? '',
+    headRef: row.head?.ref,
+    headRepository: row.head?.repo?.full_name,
   }
 }

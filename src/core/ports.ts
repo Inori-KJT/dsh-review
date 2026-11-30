@@ -26,6 +26,7 @@ export interface ForgePort {
   /** 发评审评论的凭据身份，用来在重试时核对已有评论作者。 */
   publicationLogin?(): Promise<string>
   listPulls(query: { repo: string; state: 'open' | 'all'; updatedSince?: string }): Promise<PullSummary[]>
+  listRecentPushes?(repo: string): Promise<RepositoryPush[]>
   getPull(repo: string, pr: number): Promise<PullDetail | undefined>
   listComments(repo: string, pr: number, since?: string): Promise<CommentSummary[]>
   /** 以下三个只允许在可写仓库和允许发布的运行中调用。 */
@@ -43,8 +44,16 @@ export interface PullSummary {
   baseSha: string
   author: string
   updatedAt: string
+  headRef?: string
+  headRepository?: string
   /** 来自可信平台事件的明确分类。按作者猜测不能证明这是机器人修复。 */
   changeSource?: 'bot_fix_push' | 'human_push' | 'rebase'
+}
+
+export interface RepositoryPush {
+  actor: string
+  branch: string
+  headSha: string
 }
 
 export interface PullDetail extends PullSummary {

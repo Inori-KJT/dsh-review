@@ -135,6 +135,7 @@ dsh plugin --profile review add "link:/opt/dsh-review"
 | `writableRepos` | 否 | 允许插件发布的仓库，默认为空 |
 | `commentRepos` | 否 | 在可写名单内明确开启行内评论和摘要的仓库，默认只记录 |
 | `gateRepos` | 否 | 允许持有 `DSH_REVIEW_GATE_TOKEN` 的 CI 查询评审结论的仓库 |
+| `developmentBotLogins` | 否 | GitCode 上的独立开发机器人登录名。已有待修复或待人工确认的评审时，按仓库推送事件中匹配分支和 head 的身份计算机器人轮次 |
 | `resumeOnStart` | 否 | 重启后是否接着跑没跑完的活，默认是 |
 
 启用评审查询后，PR 描述可用 Markdown 二级标题 `## 验收条件` 或 `## Acceptance Criteria`，正文写能核对的行为，例如「金额恰好达到门槛时通过」。标题和完整描述必须在评审输入限额内。未提供可用验收条件时仍会评审代码，门禁查询会报告 `requirements_missing`。修改标题或描述后要人工发起重审，原通过结论会在门禁查询时失效。已保存的早期评审记录需要重审一次才能作为门禁依据。
@@ -148,6 +149,8 @@ node scripts/check-review-gate.mjs "$REVIEW_ORIGIN" "$REPO" "$PR" "$BASE_SHA" "$
 脚本只在服务实时返回该仓库、PR 和两个提交的明确通过结论时退出 `0`。GitCode 个人测试仓的通用流水线检查会保留同一提交上的旧成功。启用平台强制阻断前，需要验证实际合并流程会强制读取当前结论。
 
 启用评论发布或门禁查询的实例需要独立的 `DSH_REVIEW_OPERATOR_TOKEN`。浏览器访问面板时用用户名 `operator` 和该凭据登录。通过本机连接或 SSH 隧道访问面板。把评审服务和可执行代码的 SuperAgent worker 放在不同系统账号或容器，由评审服务保管操作员凭据。CI 只持有查询凭据。
+
+配置 `developmentBotLogins` 后，评审服务读取 GitCode 仓库最近 100 条推送事件。匹配不到变更版本时等下一轮轮询，仍无法确认时记日志并继续普通复审。跨仓 PR 也走普通复审。开发机器人应使用独立的平台账号，便于把人的提交排除在机器人修复轮次之外。
 
 **第六步，启动。**
 

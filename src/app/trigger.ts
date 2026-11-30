@@ -6,8 +6,8 @@
  *
  * 增量重审的规则也在这里：同一 PR 的新 head 触发第 N+1 轮，`since` 取上一轮的 head。
  */
-import type { Depth, PublishMode, Run } from '../core/model.ts'
-import type { ForgePort } from '../core/ports.ts'
+import type { Depth, PublishMode, ReviewConclusion, Run } from '../core/model.ts'
+import type { ForgePort, PullSummary, RepositoryPush } from '../core/ports.ts'
 import type { SubmitRequest, SubmitResult } from './scheduler.ts'
 
 export interface TriggerTarget {
@@ -23,6 +23,9 @@ export interface PollingTriggerOptions {
   /** 查询当前记录，避免在全局历史分页里推断版本。 */
   currentRun?: (repo: string, pr: number) => Promise<Run | undefined>
   listRuns?: () => Promise<Run[]>
+  developmentBotLogins?: ReadonlySet<string>
+  previousConclusion?: (run: Run) => Promise<ReviewConclusion>
+  onPushEventProblem?: (repo: string, message: string) => void
   /** 每个仓库在本地的克隆路径。 */
   repoPathFor: (repo: string) => string
   targets: TriggerTarget[]
@@ -47,6 +50,7 @@ export interface PollOutcome {
 
 export class PollingTrigger {
   private readonly options: PollingTriggerOptions
+  private awaitingPushEvents = new Set<string>()
 
   constructor(options: PollingTriggerOptions) {
     this.options = options
@@ -56,9 +60,16 @@ export class PollingTrigger {
   async pollOnce(): Promise<PollOutcome> {
     const outcome: PollOutcome = { submitted: [], blocked: [], unchanged: 0 }
     const runs = await this.options.listRuns?.() ?? []
+    const awaiting = new Set<string>()
 
     for (const target of this.options.targets) {
       const pulls = await this.options.forge.listPulls({ repo: target.repo, state: 'open' })
+      let events: Promise<RepositoryPush[]> | undefined
+      const readEvents = () => events ??= (this.options.forge.listRecentPushes?.(target.repo) ?? Promise.resolve([]))
+        .catch(() => {
+          this.options.onPushEventProblem?.(target.repo, '读取平台推送事件失败')
+          return []
+        })
       for (const pull of pulls) {
         if (pull.headSha.length === 0) continue
         const last = await this.options.currentRun?.(target.repo, pull.number)
@@ -68,7 +79,8 @@ export class PollingTrigger {
           if (last.status === 'queued') await this.options.start?.(last.id)
           continue
         }
-        const source = !last ? 'pr_opened' : last.baseSha !== pull.baseSha ? 'rebase' : pull.changeSource ?? 'human_push'
+        const source = await this.source(target.repo, pull, last, readEvents, awaiting)
+        if (!source) continue
         const round = Math.min(3, (last?.round ?? 0) + Number(source === 'bot_fix_push'))
         const since = source === 'rebase' ? undefined : last?.headSha
 
@@ -104,7 +116,28 @@ export class PollingTrigger {
         }
       }
     }
+    this.awaitingPushEvents = awaiting
     return outcome
+  }
+
+  private async source(repo: string, pull: PullSummary, last: Run | undefined,
+    readEvents: () => Promise<RepositoryPush[]>, awaiting: Set<string>) {
+    if (!last) return 'pr_opened'
+    if (last.baseSha !== pull.baseSha) return 'rebase'
+    if (pull.changeSource) return pull.changeSource
+    const bots = this.options.developmentBotLogins
+    if (!bots?.size || pull.headRepository?.toLowerCase() !== repo.toLowerCase() || !pull.headRef) return 'human_push'
+    const prior = await this.options.previousConclusion?.(last)
+    if (prior !== 'needs_fix' && prior !== 'needs_human') return 'human_push'
+    const push = (await readEvents()).find(event => event.branch === pull.headRef && event.headSha === pull.headSha)
+    if (push) return bots.has(push.actor.toLowerCase()) ? 'bot_fix_push' : 'human_push'
+    const version = JSON.stringify([repo, pull.number, pull.baseSha, pull.headSha])
+    if (this.awaitingPushEvents.has(version)) {
+      this.options.onPushEventProblem?.(repo, `PR #${pull.number} 未找到对应推送事件，按普通复审处理`)
+      return 'human_push'
+    }
+    awaiting.add(version)
+    return undefined
   }
 
   /** 常驻轮询。返回 stop 函数。 */

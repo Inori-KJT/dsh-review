@@ -31,6 +31,8 @@ export interface ReviewConfig {
   commentRepos?: string[]
   /** 允许流水线读取结论的仓库。凭据从 DSH_REVIEW_GATE_TOKEN 读取。 */
   gateRepos?: string[]
+  /** 独立的开发机器人账号，用于 GitCode 推送事件的修复轮次归因。 */
+  developmentBotLogins?: string[]
   /** 只监听这些仓库；缺省为 repos 的全部键。 */
   targets?: string[]
   /** 轮询间隔，秒。 */
@@ -97,6 +99,10 @@ export async function apply(ctx: {
   }
   if (operatorToken && operatorToken === gateToken) throw new Error('面板与门禁需使用不同的凭据')
   const modeForRepo = (repo: string): PublishMode => commented.has(repo) ? 'comment' : 'record'
+  if (config.developmentBotLogins !== undefined && (!Array.isArray(config.developmentBotLogins) ||
+      config.developmentBotLogins.some(login => typeof login !== 'string' || !/^[\w.-]+$/.test(login)))) {
+    throw new Error('dsh-review developmentBotLogins 必须是平台登录名列表')
+  }
 
   probe('building deps')
   const deps: CliDeps = buildDeps({
@@ -131,6 +137,9 @@ export async function apply(ctx: {
     forge: deps.forge,
     submit: request => deps.scheduler.submit(request),
     currentRun: (repo, pr) => deps.store.currentRun(repo, pr),
+    developmentBotLogins: new Set(config.developmentBotLogins?.map(login => login.toLowerCase())),
+    previousConclusion: run => deps.scheduler.conclusion(run.repo, run.pr, run.baseSha, run.headSha),
+    onPushEventProblem: (repo, message) => ctx.logger?.warn('dsh-review %s：%s', repo, message),
     repoPathFor: repo => config.repos[repo] ?? '',
     targets,
     depth: config.depth ?? 'standard',

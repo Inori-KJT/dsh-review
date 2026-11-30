@@ -10,7 +10,7 @@ import assert from 'node:assert/strict'
 import { PollingTrigger } from '../src/app/trigger.ts'
 import { GitCodeForge, NotEnabled } from '../src/adapters/gitcode-forge.ts'
 import type { Run } from '../src/core/model.ts'
-import type { PullSummary } from '../src/core/ports.ts'
+import type { PullSummary, RepositoryPush } from '../src/core/ports.ts'
 
 /** 可编排的 Forge，只实现触发器需要的读取方法。 */
 class StubForge {
@@ -154,6 +154,47 @@ test('多个 PR 各自独立计轮次', async () => {
   assert.equal(byPr.get(2)?.round, 1)
 })
 
+test('评审待修复时按平台推送事件归因，作者、其他分支和跨仓事件不作依据', async () => {
+  const forge = Object.assign(new StubForge(), { listRecentPushes: async () => events })
+  let events: RepositoryPush[] = [
+    { actor: 'Dev-Bot', branch: 'work/one', headSha: 'a2' },
+    { actor: 'Dev-Bot', branch: 'work/other', headSha: 'b2' },
+    { actor: 'Dev-Bot', branch: 'work/two', headSha: 'old-b2' },
+    { actor: 'Dev-Bot', branch: 'work/three', headSha: 'c2' },
+    { actor: 'Dev-Bot', branch: 'work/four', headSha: 'd2' },
+  ]
+  forge.pulls = [
+    { ...pull(1, 'a2'), headRef: 'work/one', headRepository: 'r/X' },
+    { ...pull(2, 'b2'), headRef: 'work/two', headRepository: 'R/x', author: 'dev-bot' },
+    { ...pull(3, 'c2'), headRef: 'work/three', headRepository: 'fork/x', author: 'dev-bot' },
+    { ...pull(4, 'd2'), headRef: 'work/four', headRepository: 'R/x', author: 'dev-bot' },
+    { ...pull(5, 'e2'), headRef: 'work/five', headRepository: 'R/x', author: 'dev-bot' },
+  ]
+  const runs = forge.pulls.map(item => runOf({ id: 'last-' + item.number, pr: item.number, round: 1 }))
+  const sources = new Map<number, string | undefined>()
+  const instance = new PollingTrigger({
+    forge,
+    listRuns: async () => runs,
+    targets: [{ repo: 'R/x' }],
+    repoPathFor: () => '/tmp/x',
+    developmentBotLogins: new Set(['dev-bot']),
+    previousConclusion: async run => run.pr === 4 ? 'pass' : 'needs_fix',
+    submit: async request => {
+      sources.set(request.pr, request.trigger)
+      return { runId: 'next-' + request.pr, reused: false }
+    },
+  })
+  assert.deepEqual((await instance.pollOnce()).submitted.map(item => [item.pr, item.round]), [[1, 2], [3, 1], [4, 1]])
+  assert.equal(sources.get(1), 'bot_fix_push')
+  assert.equal(sources.get(3), 'human_push')
+  assert.equal(sources.get(4), 'human_push')
+  forge.pulls = forge.pulls.filter(item => item.number === 2 || item.number === 5)
+  events = [{ actor: 'Dev-Bot', branch: 'work/two', headSha: 'b2' }]
+  assert.deepEqual((await instance.pollOnce()).submitted.map(item => [item.pr, item.round]), [[2, 2], [5, 1]])
+  assert.equal(sources.get(2), 'bot_fix_push')
+  assert.equal(sources.get(5), 'human_push')
+})
+
 test('熔断被拦下时不报成已提交', async () => {
   const forge = new StubForge()
   forge.pulls = [pull(1, 'head-2')]
@@ -220,6 +261,25 @@ test('getPull 返回标题与描述', async () => {
   const pull = await forge.getPull('R/x', 312)
   assert.equal(pull?.title, PULL_JSON.title)
   assert.equal(pull?.description, PULL_JSON.body)
+})
+
+test('GitCode 读取仓库推送事件的账号和提交，忽略标签、删除与缺失账号', async () => {
+  const head = 'b'.repeat(40)
+  const event = { action: 'pushed', ref_type: 'branch', ref: 'agent/fix', commit_to: head }
+  const events = [
+    { author_username: 'dev-bot', push_data: event },
+    { author_username: 'human', push_data: { ...event, ref_type: 'tag' } },
+    { author_username: 'human', push_data: { ...event, action: 'removed' } },
+    { push_data: event },
+  ]
+  const { impl, calls } = fakeFetch({ events })
+  const forge = new GitCodeForge({ token: 'test-token', fetchImpl: impl })
+  assert.deepEqual(await forge.listRecentPushes('R/x'), [{ actor: 'dev-bot', branch: 'agent/fix', headSha: head }])
+  assert.deepEqual(await new GitCodeForge({ token: 't', fetchImpl: fakeFetch(events).impl }).listRecentPushes('R/x'),
+    [{ actor: 'dev-bot', branch: 'agent/fix', headSha: head }])
+  assert.equal(calls[0].url.pathname, '/api/v5/repos/R/x/events')
+  assert.equal(calls[0].url.searchParams.get('filter'), 'push')
+  assert.equal(new Headers(calls[0].init?.headers).get('authorization'), 'Bearer test-token')
 })
 
 test('getPull 遇到 404 返回 undefined 而不是抛错', async () => {

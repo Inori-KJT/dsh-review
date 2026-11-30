@@ -43,6 +43,10 @@ export class GuardedForge implements ForgePort {
     return this.#forge.listPulls(query)
   }
 
+  async listRecentPushes(repo: string) {
+    return await this.#forge.listRecentPushes?.(repo) ?? []
+  }
+
   getPull(repo: string, pr: number) {
     return this.#forge.getPull(repo, pr)
   }
