@@ -35,6 +35,13 @@ export class FakeVcs implements VcsPort {
     return this.config.diff
   }
 
+  async readPatch(): Promise<string> { return '+return result' }
+
+  async listRuleFiles(_repoPath: string, base: string): Promise<string[]> {
+    const prefix = `${base}:.dsh-review/`
+    return Object.keys(this.config.files ?? {}).filter(key => key.startsWith(prefix)).map(key => key.slice(base.length + 1))
+  }
+
   async blame(): Promise<BlameLine[]> {
     return []
   }
@@ -44,11 +51,11 @@ export class FakeVcs implements VcsPort {
     return this.config.files?.[`${sha}:${path}`]
   }
 
-  async makeWorktree(_repoPath: string, sha: string, targetDir: string, readOnly: boolean): Promise<void> {
-    this.worktrees.push({ sha, targetDir, readOnly })
+  async withReviewTree<T>(repoPath: string, sha: string, use: (cwd: string) => Promise<T>): Promise<T> {
+    const targetDir = `${repoPath}-review-${this.worktrees.length}`
+    this.worktrees.push({ sha, targetDir, readOnly: true })
+    return use(targetDir)
   }
-
-  async removeWorktree(): Promise<void> {}
 
   async buildCandidate(): Promise<{ sha: string; conflicts: string[] }> {
     return { sha: 'candidate-sha', conflicts: [] }
@@ -147,7 +154,7 @@ export class FakeAgentRunner implements AgentRunner {
     const batchIndex = this.calls.filter(call => call.role === 'verifier').length - 1
     const verdicts: SubmittedVerdict[] = this.config.verify
       ? this.config.verify(request as unknown as AgentRunnerRequest<SubmittedVerdict>, batchIndex)
-      : Array.from({ length: request.submit.max }, () => ({ verdict: 'stands' as const, reproducesOnBase: 'no' as const }))
+      : (request.findingIds ?? []).map(findingId => ({ findingId, verdict: 'stands' as const, reproducesOnBase: 'no' as const }))
     current.itemCount = verdicts.length
     return { sessionId, items: verdicts as unknown as T[], usage, ended }
   }

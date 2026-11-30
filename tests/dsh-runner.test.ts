@@ -268,3 +268,41 @@ test('会话标题带角色与 profile，并回报给面板', async () => {
   assert.equal(sessions.length, 1)
   assert.match(sessions[0], /dsh-review-finder/)
 })
+
+test('S1 工具隔离：base、head 和仓内搜索只读，投票校验批次与编号', async () => {
+  const root = tempTree()
+  writeFileSync(join(root, '.git'), 'private metadata')
+  const agent = new FakeAgent('s1-tools')
+  const { instance } = runner(agent)
+  const running = instance.run(request(root, {
+    role: 'verifier',
+    readOnlyTools: ['working_directory'],
+    findingIds: ['finding-a', 'finding-b'],
+    readBaseFile: async path => path === 'lib/a.js' ? 'line 1\nline 2\n' : undefined,
+    submit: { name: 'submit_verdict', schema: { type: 'object' }, max: 2 },
+  }))
+  await new Promise(resolveWait => setTimeout(resolveWait, 20))
+  try {
+    assert.deepEqual(agent.restricted, ['working_directory'])
+    const readHead = agent.registry.get('read_file')!
+    const readBase = agent.registry.get('read_base_file')!
+    const search = agent.registry.get('search_files')!
+    const submit = agent.registry.get('submit_verdict')!
+    assert.throws(() => readHead.execute({ path: '.git' }), /拒绝/)
+    await assert.rejects(async () => readBase.execute({ path: '../lib/a.js' }), /相对路径/)
+    assert.deepEqual(await readBase.execute({ path: 'lib/a.js', startLine: 2, limit: 1 }), { path: 'lib/a.js', text: 'line 2' })
+    assert.deepEqual(search.execute({ text: 'module.exports' }), {
+      results: [{ path: join('lib', 'a.js'), line: 1, text: 'module.exports = 1' }], truncated: false,
+    })
+    assert.doesNotMatch(JSON.stringify(search.execute({})), /\.git|outside-link/)
+    assert.throws(() => submit.execute({ findingId: 'foreign', verdict: 'stands', reproducesOnBase: 'no' }), /不属于本批/)
+    assert.throws(() => submit.execute({ findingId: 'finding-a', verdict: 'invalid', reproducesOnBase: 'no' }), /有效结论/)
+    submit.execute({ findingId: 'finding-b', verdict: 'rejected', reproducesOnBase: 'no' })
+    assert.throws(() => submit.execute({ findingId: 'finding-b', verdict: 'stands', reproducesOnBase: 'no' }), /已经提交/)
+    submit.execute({ findingId: 'finding-a', verdict: 'stands', reproducesOnBase: 'no' })
+  } finally {
+    agent.finish()
+  }
+  const result = await running
+  assert.deepEqual(result.items.map(item => (item as { findingId: string }).findingId), ['finding-b', 'finding-a'])
+})

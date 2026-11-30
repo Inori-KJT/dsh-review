@@ -164,7 +164,7 @@ test('取消传到 AgentRunner：find 之后不再起核实会话', async () => 
       }
       const items = req.role === 'finder'
         ? [{ ...sampleFinding({ severity: 'nit' }) }] as unknown as T[]
-        : [{ verdict: 'stands', reproducesOnBase: 'no' }] as unknown as T[]
+        : [{ findingId: req.findingIds?.[0], verdict: 'stands', reproducesOnBase: 'no' }] as unknown as T[]
       return { sessionId: 's1', items, usage: { turns: 1, durationMs: 10 }, ended: 'done' }
     },
   }
@@ -210,7 +210,7 @@ test('发现与投票落库，事件流完整', async () => {
   const agents = new FakeAgentRunner({
     finders: { correctness: [sampleFinding({ severity: 'nit' })], security: [] },
     verify: (req: AgentRunnerRequest<SubmittedVerdict>) =>
-      Array.from({ length: req.submit.max }, () => ({ verdict: 'stands' as const, reproducesOnBase: 'no' as const })),
+      (req.findingIds ?? []).map(findingId => ({ findingId, verdict: 'stands' as const, reproducesOnBase: 'no' as const })),
   })
   const scheduler = new Scheduler({ store, deps: { vcs, forge, agents }, table: stageTable })
   const { runId } = await scheduler.submit(request({ depth: 'quick' }))

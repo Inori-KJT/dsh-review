@@ -10,6 +10,7 @@ import assert from 'node:assert/strict'
 import { newRun, runPipeline } from '../src/core/run.ts'
 import { stageTable, summaryBody, inlineBody, markStale, publish } from '../src/stages/index.ts'
 import { PRESETS } from '../src/core/pipeline.ts'
+import { reviewDisposition } from '../src/core/review-disposition.ts'
 import { applyVerdicts } from '../src/stages/agents.ts'
 import { FakeVcs, FakeForge, FakeAgentRunner, sampleDiff, sampleFinding } from '../src/adapters/fakes.ts'
 import { fingerprintV1, normalizeCode } from '../src/core/fingerprint.ts'
@@ -118,10 +119,9 @@ test('会话数耗尽后不再起新会话，剩余候选标 unverified', async 
   // find 阶段按严重度排序，Important 排在最前，因此第一批是它、第二批才是三处 Nit。
   assert.ok(unverified.length > 0,
     `应留下未核实项；实际状态 ${state.findings.map(f => f.status).join(',')}`)
-  // 该场景下没有任何一条应当被发布：Important 只有一票（quick 无加票席位），
-  // 三处 Nit 则因核实席位用尽停在 unverified。
-  assert.equal(state.published.length, 0,
-    `不应发布任何一条；实际发布 ${state.published.map(f => f.id).join(',')}`)
+  // Important 一票只能展示，未核实的 Nit 不发布。
+  assert.equal(state.published.length, 1)
+  assert.equal(reviewDisposition(state.published[0], state.votes), 'shown')
   for (const finding of state.published) {
     assert.notEqual(finding.status, 'unverified', '未核实的发现绝不能发布')
   }
@@ -137,19 +137,19 @@ test('投票：Nit 一票成立即通过', async () => {
   assert.equal(target?.status, 'published')
 })
 
-test('投票：Important 只有一票成立时被否决', async () => {
+test('投票：Important 一票成立时仅作建议', async () => {
   const important = sampleFinding({ severity: 'important' })
   const { deps: runDeps } = deps({
     finders: { correctness: [important], security: [] },
     verify: request => {
-      const max = (request as { submit: { max: number } }).submit.max
-      return Array.from({ length: max }, () => ({ verdict: 'stands' as const, reproducesOnBase: 'no' as const }))
+      const ids = (request as { findingIds: readonly string[] }).findingIds
+      return ids.map(findingId => ({ findingId, verdict: 'stands' as const, reproducesOnBase: 'no' as const }))
     },
   })
   const state = await runPipeline(makeState({ depth: 'quick' }), runDeps, stageTable)
-  // quick 档没有加票席位，Important 拿不到第二票。
   const target = state.findings.find(finding => finding.category === 'correctness')
-  assert.equal(target?.status, 'rejected')
+  assert.equal(target?.status, 'published')
+  assert.equal(reviewDisposition(target!, state.votes), 'shown')
 })
 
 test('投票：任意一票"不成立"即否决', async () => {
@@ -157,8 +157,8 @@ test('投票：任意一票"不成立"即否决', async () => {
   const { deps: runDeps } = deps({
     finders: { correctness: [nit], security: [] },
     verify: request => {
-      const max = (request as { submit: { max: number } }).submit.max
-      return Array.from({ length: max }, () => ({ verdict: 'rejected' as const, reproducesOnBase: 'no' as const }))
+      const ids = (request as { findingIds: readonly string[] }).findingIds
+      return ids.map(findingId => ({ findingId, verdict: 'rejected' as const, reproducesOnBase: 'no' as const }))
     },
   })
   const state = await runPipeline(makeState(), runDeps, stageTable)
@@ -171,8 +171,8 @@ test('投票：不确定不发布', async () => {
   const { deps: runDeps } = deps({
     finders: { correctness: [nit], security: [] },
     verify: request => {
-      const max = (request as { submit: { max: number } }).submit.max
-      return Array.from({ length: max }, () => ({ verdict: 'uncertain' as const, reproducesOnBase: 'unknown' as const }))
+      const ids = (request as { findingIds: readonly string[] }).findingIds
+      return ids.map(findingId => ({ findingId, verdict: 'uncertain' as const, reproducesOnBase: 'unknown' as const }))
     },
   })
   const state = await runPipeline(makeState(), runDeps, stageTable)
@@ -188,8 +188,8 @@ test('Pre-existing：三个条件齐才判既有', async () => {
   const { deps: runDeps } = deps({
     finders: { correctness: [outside], security: [] },
     verify: request => {
-      const max = (request as { submit: { max: number } }).submit.max
-      return Array.from({ length: max }, () => ({ verdict: 'stands' as const, reproducesOnBase: 'yes' as const }))
+      const ids = (request as { findingIds: readonly string[] }).findingIds
+      return ids.map(findingId => ({ findingId, verdict: 'stands' as const, reproducesOnBase: 'yes' as const }))
     },
   })
   const state = await runPipeline(makeState(), runDeps, stageTable)
@@ -202,8 +202,8 @@ test('Pre-existing：任一条不满足就按本 PR 引入处理', async () => {
   const { deps: runDeps } = deps({
     finders: { correctness: [inDiff], security: [] },
     verify: request => {
-      const max = (request as { submit: { max: number } }).submit.max
-      return Array.from({ length: max }, () => ({ verdict: 'stands' as const, reproducesOnBase: 'yes' as const }))
+      const ids = (request as { findingIds: readonly string[] }).findingIds
+      return ids.map(findingId => ({ findingId, verdict: 'stands' as const, reproducesOnBase: 'yes' as const }))
     },
   })
   const state = await runPipeline(makeState(), runDeps, stageTable)
@@ -217,8 +217,8 @@ test('Pre-existing：verifier 说不复现则按本 PR 引入处理', async () =
   const { deps: runDeps } = deps({
     finders: { correctness: [outside], security: [] },
     verify: request => {
-      const max = (request as { submit: { max: number } }).submit.max
-      return Array.from({ length: max }, () => ({ verdict: 'stands' as const, reproducesOnBase: 'no' as const }))
+      const ids = (request as { findingIds: readonly string[] }).findingIds
+      return ids.map(findingId => ({ findingId, verdict: 'stands' as const, reproducesOnBase: 'no' as const }))
     },
   })
   const state = await runPipeline(makeState(), runDeps, stageTable)
@@ -389,7 +389,7 @@ test('行内评论内嵌隐藏指纹标记', () => {
 
 // ---------- applyVerdicts 单元 ----------
 
-test('applyVerdicts：两票成立才让 Important 通过', () => {
+test('applyVerdicts：两场独立会话的肯定票使 Important 达到阻断阈值', () => {
   const state = makeState()
   // applyVerdicts 只处理 candidate 与 verified，因此这里必须显式给 candidate。
   state.findings.push({ ...sampleShape(sampleFinding({ severity: 'important' })), status: 'candidate' } as never)
@@ -399,4 +399,29 @@ test('applyVerdicts：两票成立才让 Important 通过', () => {
   )
   applyVerdicts(state)
   assert.equal(state.findings[0].status, 'verified')
+  assert.equal(reviewDisposition(state.findings[0], state.votes), 'blocking')
+})
+
+test('逆序核实按编号对号，第二会话的否决取消阻断资格', async () => {
+  const first = sampleFinding({ line: 14, title: '保留建议', outcome: '错误 A', severity: 'important' })
+  const second = sampleFinding({ line: 16, title: '首轮否决', outcome: '错误 B', severity: 'important' })
+  const third = sampleFinding({ line: 18, title: '次轮否决', outcome: '错误 C', severity: 'important' })
+  const { deps: runDeps, agents } = deps({
+    finders: { correctness: [first, second, third] },
+    verify: (request, index) => {
+      const ids = (request as { findingIds: readonly string[] }).findingIds
+      return ids.map((findingId, i): SubmittedVerdict => ({
+        findingId,
+        verdict: index === 0 ? (i === 1 ? 'rejected' : 'stands') : (i === 0 ? 'uncertain' : 'rejected'),
+        reproducesOnBase: 'no',
+      })).reverse()
+    },
+  })
+  const state = await runPipeline(makeState(), runDeps, stageTable)
+  const byTitle = new Map(state.findings.map(finding => [finding.title, finding]))
+  assert.equal(reviewDisposition(byTitle.get('保留建议')!, state.votes), 'shown')
+  assert.equal(byTitle.get('首轮否决')?.status, 'rejected')
+  assert.equal(byTitle.get('次轮否决')?.status, 'rejected')
+  assert.equal(state.votes.filter(v => v.findingId === byTitle.get('首轮否决')?.id).length, 1)
+  assert.equal(agents.calls.filter(call => call.profile === 'verifier-second').length, 1)
 })

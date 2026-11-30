@@ -49,10 +49,11 @@ export interface CommentSummary {
 /** 仓库访问。v1 用 git CLI 实现。 */
 export interface VcsPort {
   diff(repoPath: string, base: string, head: string): Promise<DiffSummary>
+  readPatch(repoPath: string, base: string, head: string, paths: string[]): Promise<string>
   blame(repoPath: string, sha: string, path: string): Promise<BlameLine[]>
   readFileAt(repoPath: string, sha: string, path: string): Promise<string | undefined>
-  makeWorktree(repoPath: string, sha: string, targetDir: string, readOnly: boolean): Promise<void>
-  removeWorktree(targetDir: string): Promise<void>
+  listRuleFiles(repoPath: string, base: string): Promise<string[]>
+  withReviewTree<T>(repoPath: string, head: string, use: (cwd: string) => Promise<T>): Promise<T>
   /** 预留：V2 的合并候选版本。 */
   buildCandidate(repoPath: string, base: string, prs: number[]): Promise<{ sha: string; conflicts: string[] }>
 }
@@ -77,6 +78,9 @@ export interface AgentRunnerRequest<T> {
   cwd: string
   readOnlyTools: string[]
   submit: { name: string; schema: unknown; max: number }
+  /** 可用编号同时约束工具入口和核实阶段。 */
+  findingIds?: readonly string[]
+  readBaseFile?: (path: string) => Promise<string | undefined>
   budget: { maxTurns: number; maxMs: number }
   /** 取消信号。置位后适配器应尽快停止并如实报告 ended。 */
   signal?: { readonly aborted: boolean }
@@ -178,6 +182,7 @@ export interface SubmittedFinding {
 
 /** 一次核实意见。 */
 export interface SubmittedVerdict {
+  findingId: string
   verdict: 'stands' | 'rejected' | 'uncertain'
   reproducesOnBase: 'yes' | 'no' | 'unknown'
   evidence?: string

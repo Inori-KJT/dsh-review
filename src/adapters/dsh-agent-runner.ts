@@ -11,10 +11,11 @@
  *
  * 只依赖结构类型，不 import 任何 @deepseek-ai 包，因此可以用假宿主单测。
  */
-import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { isAbsolute, relative, resolve } from 'node:path'
+import { readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import type { AgentRunner, AgentRunnerRequest, AgentRunnerResult } from '../core/ports.ts'
+import { sanitize } from '../core/sanitize.ts'
 
 /* ---------- 宿主的结构类型 ---------- */
 
@@ -77,15 +78,19 @@ export const DEFAULT_READ_ONLY_TOOLS = ['glob', 'grep', 'working_directory']
 export function containPath(root: string, raw: unknown): string | undefined {
   if (typeof raw !== 'string' || raw.length === 0) return undefined
   const rootReal = safeRealpath(root) ?? resolve(root)
+  const contained = (path: string) => {
+    const rel = relative(rootReal, path)
+    return !isAbsolute(rel) && !rel.split(sep).some(part => part === '..' || part === '.git')
+  }
   const candidate = isAbsolute(raw) ? raw : resolve(rootReal, raw)
   const lexical = resolve(candidate)
-  if (lexical !== rootReal && !lexical.startsWith(rootReal + '/')) return undefined
+  if (!contained(lexical)) return undefined
   const real = safeRealpath(lexical)
   if (real === undefined) {
     // 文件不存在时 realpath 会失败；此时只认字面判断的结果，且要求它确实在 root 内。
-    return lexical === rootReal || lexical.startsWith(rootReal + '/') ? lexical : undefined
+    return lexical
   }
-  return real === rootReal || real.startsWith(rootReal + '/') ? real : undefined
+  return contained(real) ? real : undefined
 }
 
 function safeRealpath(path: string): string | undefined {
@@ -113,6 +118,7 @@ export class DshAgentRunner implements AgentRunner {
     const preset = request.role === 'finder' ? this.options.finderPreset : this.options.verifierPreset
     const sessionId = `dsh-review-${request.role}-${(this.seq += 1).toString().padStart(3, '0')}-${startedAt}`
     const items: T[] = []
+    const submittedIds = new Set<string>()
     const disposers: Array<() => void> = []
     let ended: AgentRunnerResult<T>['ended'] = 'error'
 
@@ -125,9 +131,11 @@ export class DshAgentRunner implements AgentRunner {
 
     try {
       // 1 限制工具：只写全局工具名；自己注册的工具对限制免疫。
-      const allow = [...new Set([...this.options.readOnlyTools, ...request.readOnlyTools])]
-        .filter(name => this.options.readOnlyTools.includes(name) || DEFAULT_READ_ONLY_TOOLS.includes(name))
+      const allow = request.readOnlyTools.filter(name => this.options.readOnlyTools.includes(name))
       const tools = agent.ctx?.tools
+      if (request.readBaseFile && (!tools?.restrict || !tools.guard || !tools.register)) {
+        throw new Error('评审会话缺少必需的工具隔离接口')
+      }
       if (tools?.restrict) disposers.push(tools.restrict({ allow }))
 
       // 2 守卫：读 execution.arguments，越界即拒。
@@ -142,28 +150,60 @@ export class DshAgentRunner implements AgentRunner {
 
       // 3 自注册只读工具，把路径判断放在引擎侧，不依赖宿主行为。
       if (tools?.register) {
+        const readParameters = {
+          type: 'object', additionalProperties: false, required: ['path'],
+          properties: { path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, limit: { type: 'integer', minimum: 1 } },
+        }
         disposers.push(tools.register({
           name: 'read_file',
           description: '读取工作目录内某个相对路径的文本。只接受相对路径，越界一律拒绝。',
-          parameters: {
-            type: 'object',
-            additionalProperties: false,
-            required: ['path'],
-            properties: { path: { type: 'string' }, limit: { type: 'integer', minimum: 1 } },
-          },
+          parameters: readParameters,
           output: {
             schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
           },
           execute: args => {
-            const input = args as { path?: string; limit?: number }
-            const target = containPath(request.cwd, input.path)
+            const input = args as { path?: string; startLine?: number; limit?: number }
+            const target = input.path && !isAbsolute(input.path) && containPath(request.cwd, input.path)
             if (!target) throw new Error(`拒绝：${String(input.path)} 在允许范围之外`)
             if (!statSync(target).isFile()) throw new Error(`不是文件: ${String(input.path)}`)
-            const text = readFileSync(target, 'utf8').split('\n').slice(0, input.limit ?? 200).join('\n')
+            const text = excerpt(readFileSync(target, 'utf8'), input.startLine, input.limit)
             return { path: relative(request.cwd, target), text }
           },
         }))
+        if (request.readBaseFile) {
+          disposers.push(tools.register({
+            name: 'search_files',
+            description: '在 head 工作目录中列出文件，或按 literal 文本查找。不会跟随链接。',
+            parameters: {
+              type: 'object', additionalProperties: false,
+              properties: { path: { type: 'string' }, text: { type: 'string', maxLength: 256 } },
+            },
+            output: {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+            },
+            execute: args => searchFiles(request.cwd, args as { path?: string; text?: string }),
+          }))
+          const readBaseFile = request.readBaseFile
+          disposers.push(tools.register({
+            name: 'read_base_file',
+            description: '读取本次 PR 的固定 base 版本中的相对路径。',
+            parameters: readParameters,
+            output: {
+              schema: { type: 'object', additionalProperties: true },
+              render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+            },
+            execute: async args => {
+              const { path, startLine, limit } = args as { path?: string; startLine?: number; limit?: number }
+              if (!path || isAbsolute(path) || path.split(/[/\\]/).some(part => part === '..' || part === '.git') || path.includes('\0')) {
+                throw new Error('base 文件只接受工作目录内的相对路径')
+              }
+              const text = await readBaseFile(path)
+              return text === undefined ? { path, missing: true } : { path, text: excerpt(text, startLine, limit) }
+            },
+          }))
+        }
 
         // 4 提交工具：结构化入口，参数由适配器再校验一遍。
         disposers.push(tools.register({
@@ -179,6 +219,16 @@ export class DshAgentRunner implements AgentRunner {
           execute: args => {
             if (items.length >= request.submit.max) {
               throw new Error(`已达本次上限 ${request.submit.max} 条`)
+            }
+            if (request.findingIds) {
+              const vote = args as { findingId?: string; verdict?: string; reproducesOnBase?: string } | undefined
+              if (typeof vote?.findingId !== 'string' || !request.findingIds.includes(vote.findingId)) {
+                throw new Error('findingId 不属于本批')
+              }
+              if (submittedIds.has(vote.findingId)) throw new Error('本会话已经提交该 findingId')
+              if (!['stands', 'rejected', 'uncertain'].includes(vote.verdict ?? '') ||
+                  !['yes', 'no', 'unknown'].includes(vote.reproducesOnBase ?? '')) throw new Error('核实意见缺少有效结论')
+              submittedIds.add(vote.findingId)
             }
             items.push(args as T)
             return { accepted: true, count: items.length }
@@ -268,4 +318,52 @@ export class DshAgentRunner implements AgentRunner {
     }
     return { ended: 'budget' }
   }
+}
+
+function excerpt(text: string, startLine = 1, limit = 200): string {
+  if (!Number.isSafeInteger(startLine) || startLine < 1 || !Number.isSafeInteger(limit) || limit < 1) {
+    throw new Error('行号和行数必须为正整数')
+  }
+  return sanitize(text.split('\n').slice(startLine - 1, startLine - 1 + Math.min(limit, 200)).join('\n').slice(0, 16000)).text
+}
+
+function searchFiles(root: string, input: { path?: string; text?: string }) {
+  const path = input.path ?? '.'
+  const directory = !isAbsolute(path) && containPath(root, path)
+  if (!directory || !statSync(directory).isDirectory()) throw new Error('只能在工作目录内搜索')
+  if (input.text !== undefined && (typeof input.text !== 'string' || !input.text || input.text.length > 256)) {
+    throw new Error('搜索文本必须包含 1 至 256 字符')
+  }
+  const directories = [directory]
+  const results: Array<{ path: string; line?: number; text?: string }> = []
+  let visited = 0
+  let truncated = false
+  while (directories.length > 0) {
+    const parent = directories.pop()!
+    for (const entry of readdirSync(parent, { withFileTypes: true })) {
+      if (++visited > 2000 || results.length >= 50) return { results, truncated: true }
+      if (entry.name === '.git' || entry.isSymbolicLink()) continue
+      const full = join(parent, entry.name)
+      if (entry.isDirectory()) directories.push(full)
+      if (!entry.isFile()) continue
+      const relativePath = relative(root, full)
+      if (input.text === undefined) {
+        results.push({ path: relativePath })
+        continue
+      }
+      if (statSync(full).size > 256_000) {
+        truncated = true
+        continue
+      }
+      const text = readFileSync(full, 'utf8')
+      if (text.includes('\0')) continue
+      const lines = text.split('\n')
+      for (let index = 0; index < lines.length; index += 1) {
+        if (!lines[index].includes(input.text)) continue
+        results.push({ path: relativePath, line: index + 1, text: sanitize(lines[index].slice(0, 400)).text })
+        if (results.length >= 50) return { results, truncated: true }
+      }
+    }
+  }
+  return { results, truncated }
 }

@@ -205,6 +205,7 @@ export class Scheduler {
         const saved = JSON.parse(progress) as Partial<PipelineState>
         if (saved.diff) state.diff = saved.diff
         if (saved.baseRules) state.baseRules = saved.baseRules
+        if (saved.intent) state.intent = saved.intent
         state.ruleFilesTouched = saved.ruleFilesTouched ?? []
         state.oversized = saved.oversized ?? false
         state.selectedPaths = saved.selectedPaths ?? []
@@ -273,6 +274,7 @@ export class Scheduler {
     await this.store.saveProgress(state.run.id, JSON.stringify({
       diff: state.diff,
       baseRules: state.baseRules,
+      intent: state.intent,
       ruleFilesTouched: state.ruleFilesTouched,
       oversized: state.oversized,
       selectedPaths: state.selectedPaths,

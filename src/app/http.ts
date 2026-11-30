@@ -12,6 +12,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 
 import type { Depth, Finding, PublishMode, Run } from '../core/model.ts'
+import { reviewDisposition } from '../core/review-disposition.ts'
 import type { ForgePort, StorePort } from '../core/ports.ts'
 import type { Scheduler } from './scheduler.ts'
 import {
@@ -139,6 +140,7 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
           findings: detail.findings.map(finding => ({
             id: finding.id, path: finding.defectLocation.path, line: finding.defectLocation.startLine,
             title: finding.title, severity: finding.severity, status: finding.status,
+            disposition: reviewDisposition(finding, detail.votesByFinding[finding.id] ?? []),
             votes: (detail.votesByFinding[finding.id] ?? []).length,
           })),
           notes: detail.notes,

@@ -14,6 +14,7 @@ import { emptyUsed, type BudgetUsed } from './budget.ts'
 export interface RuleSnapshot {
   agentsMd?: string
   reviewMd?: string
+  additional?: Record<string, string>
   /** 有哪些规则文件存在。 */
   present: string[]
 }
@@ -28,6 +29,7 @@ export interface PipelineState {
   /** collect 产出。 */
   diff?: DiffSummary
   baseRules?: RuleSnapshot
+  intent?: { title: string; description: string }
   /** PR 是否改动了规则文件；是则生成一条 held 发现。 */
   ruleFilesTouched: string[]
   /** 该 PR 已发布过的指纹及其状态，collect 时载入。 */

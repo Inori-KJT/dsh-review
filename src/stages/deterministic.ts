@@ -9,7 +9,7 @@ import { allowedSeverities } from '../core/run.ts'
 import { currentFingerprint, normalizeCode } from '../core/fingerprint.ts'
 import { oversize } from '../core/budget.ts'
 import { invariantFingerprintLifecycle, severitiesForRound } from '../core/invariants.ts'
-import { sanitizeFinding } from '../core/sanitize.ts'
+import { sanitize, sanitizeFinding } from '../core/sanitize.ts'
 import type { Category, Finding, Severity } from '../core/model.ts'
 
 const RULE_FILES = ['AGENTS.md', 'REVIEW.md']
@@ -20,14 +20,27 @@ export const collect: StageFn = async (state, deps) => {
   const { repoPath } = state
   const { baseSha, headSha, since } = state.run
   state.diff = await deps.vcs.diff(repoPath, since ?? baseSha, headSha)
+  if (state.run.pr > 0) {
+    const pull = await deps.forge.getPull(state.run.repo, state.run.pr)
+    if (pull && (pull.baseSha !== baseSha || pull.headSha !== headSha)) {
+      return 'PR 版本已变化，当前运行无法确认对应的标题和描述'
+    }
+    if (pull) state.intent = {
+      title: sanitize(pull.title).text.slice(0, 500),
+      description: sanitize(pull.description).text.slice(0, 4000),
+    }
+  }
 
   const snapshot: RuleSnapshot = { present: [] }
-  for (const name of RULE_FILES) {
+  const additional = await deps.vcs.listRuleFiles(repoPath, baseSha)
+  for (const name of [...RULE_FILES, ...additional]) {
     const text = await deps.vcs.readFileAt(repoPath, baseSha, name)
     if (text === undefined) continue
     snapshot.present.push(name)
-    if (name === 'AGENTS.md') snapshot.agentsMd = text
-    if (name === 'REVIEW.md') snapshot.reviewMd = text
+    const sanitized = sanitize(text).text
+    if (name === 'AGENTS.md') snapshot.agentsMd = sanitized
+    if (name === 'REVIEW.md') snapshot.reviewMd = sanitized
+    if (name.startsWith(RULE_DIR_PREFIX)) (snapshot.additional ??= {})[name] = sanitized
   }
   state.baseRules = snapshot
 
@@ -37,6 +50,10 @@ export const collect: StageFn = async (state, deps) => {
   if (state.ruleFilesTouched.length > 0) {
     // PR 改评审规则这件事本身就要人看，因此直接生成一条 held 发现。
     const touched = state.ruleFilesTouched[0]
+    const fingerprint = currentFingerprint.of({
+      path: touched, symbol: '', code: state.ruleFilesTouched.join(','), category: 'review-config-change', ordinal: 1,
+    })
+    if (state.findings.some(finding => finding.fingerprint === fingerprint)) return undefined
     state.findings.push(makeFinding(state, {
       category: 'review-config-change',
       severity: 'important',
@@ -47,6 +64,7 @@ export const collect: StageFn = async (state, deps) => {
       outcome: '评审规则被改动，引擎按 base 版本的规则运行，需人工确认改动意图',
       introducedByChange: 'yes',
       finderProfile: 'engine',
+      fingerprint,
       status: 'held',
     }))
   }
@@ -172,7 +190,7 @@ export const filter: StageFn = async (state) => {
   const skipped = new Set(state.skippedPaths)
   let nits = 0
   for (const finding of state.findings) {
-    if (finding.status === 'held' || finding.status === 'dismissed') continue
+    if (finding.status !== 'verified') continue
     if (skipped.has(finding.defectLocation.path)) {
       finding.status = 'dismissed'
       continue
@@ -207,7 +225,7 @@ function makeFinding(state: PipelineState, input: {
   counter += 1
   const at = new Date(state.startedAt + counter).toISOString()
   return {
-    id: `f-${counter.toString().padStart(4, '0')}`,
+    id: `${state.run.id}:f-${input.fingerprint ?? counter.toString().padStart(4, '0')}`,
     fingerprint: input.fingerprint ?? `pending-${counter}`,
     fingerprintVersion: currentFingerprint.version,
     headSha: state.run.headSha,

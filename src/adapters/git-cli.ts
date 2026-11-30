@@ -9,7 +9,8 @@
  *   3 worktree 建出来后设为只读（去掉写位），运行结束再恢复并清理。
  */
 import { execFileSync } from 'node:child_process'
-import { chmodSync, existsSync, readdirSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, lstatSync, mkdtempSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import type { BlameLine, DiffSummary, VcsPort } from '../core/ports.ts'
@@ -33,7 +34,7 @@ export class GitCli implements VcsPort {
 
   private git(repoPath: string, args: string[], allowFailure = false): string {
     try {
-      return execFileSync('git', ['-C', repoPath, ...args], {
+      return execFileSync('git', ['--no-replace-objects', '-C', repoPath, ...args], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: this.options.timeoutMs ?? 120000,
@@ -47,6 +48,7 @@ export class GitCli implements VcsPort {
 
   /** 确保本地有该 sha；没有就 fetch。 */
   async ensureSha(repoPath: string, sha: string): Promise<void> {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha)) throw new Error('审查需要完整提交 SHA')
     try {
       this.git(repoPath, ['cat-file', '-e', `${sha}^{commit}`])
       return
@@ -55,39 +57,48 @@ export class GitCli implements VcsPort {
     const url = this.options.token && remote.startsWith('https://')
       ? remote.replace('https://', `https://oauth2:${this.options.token}@`)
       : remote
-    this.git(repoPath, ['fetch', '--no-tags', '--quiet', url, sha])
+    this.git(repoPath, ['fetch', '--no-tags', '--quiet', '--', url, sha])
   }
 
   async diff(repoPath: string, base: string, head: string): Promise<DiffSummary> {
     await this.ensureSha(repoPath, base)
     await this.ensureSha(repoPath, head)
-    const raw = this.git(repoPath, ['diff', '--unified=0', '--no-color', '--no-ext-diff', '-M', '-C', base, head])
-    const changedFiles: string[] = []
+    const changedFiles = this.git(repoPath, ['diff', '--name-only', '-z', '--no-renames', base, head, '--']).split('\0').filter(Boolean)
+    const raw = this.git(repoPath, ['-c', 'core.quotePath=false', 'diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', base, head, '--'])
     const hunks: DiffSummary['hunks'] = []
+    const headers = new Map<string, string>(changedFiles.flatMap(path => [
+      [`diff --git a/${path} b/${path}`, path] as const,
+      [`diff --git ${JSON.stringify('a/' + path)} ${JSON.stringify('b/' + path)}`, path] as const,
+    ]))
     let changedLines = 0
     let current: string | undefined
 
     for (const line of raw.split('\n')) {
       if (line.startsWith('diff --git ')) {
-        const match = / b\/(.+)$/.exec(line)
-        current = match?.[1]
-        if (current && !changedFiles.includes(current)) changedFiles.push(current)
+        current = headers.get(line)
         continue
       }
-      if (line.startsWith('rename to ')) {
-        current = line.slice('rename to '.length).trim()
-        if (!changedFiles.includes(current)) changedFiles.push(current)
-        continue
-      }
-      const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line)
+      const hunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line)
       if (hunk && current) {
-        const newStart = Number(hunk[2])
-        const lines = Number(hunk[3] ?? 1)
+        const newStart = Number(hunk[3])
+        const lines = Number(hunk[4] ?? 1)
         hunks.push({ path: current, oldStart: Number(hunk[1]), newStart, lines })
-        changedLines += lines
+        changedLines += Math.max(lines, Number(hunk[2] ?? 1))
       }
     }
     return { changedFiles, changedLines, hunks }
+  }
+
+  async readPatch(repoPath: string, base: string, head: string, paths: string[]): Promise<string> {
+    if (paths.length === 0) return ''
+    await this.ensureSha(repoPath, base)
+    await this.ensureSha(repoPath, head)
+    return this.git(repoPath, ['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', base, head, '--', ...paths])
+  }
+
+  async listRuleFiles(repoPath: string, base: string): Promise<string[]> {
+    await this.ensureSha(repoPath, base)
+    return this.git(repoPath, ['ls-tree', '-r', '-z', '--name-only', base, '--', '.dsh-review/']).split('\0').filter(Boolean)
   }
 
   async blame(repoPath: string, sha: string, path: string): Promise<BlameLine[]> {
@@ -116,22 +127,25 @@ export class GitCli implements VcsPort {
     return text.length > 0 ? text : undefined
   }
 
-  async makeWorktree(repoPath: string, sha: string, targetDir: string, readOnly: boolean): Promise<void> {
+  async withReviewTree<T>(repoPath: string, sha: string, use: (cwd: string) => Promise<T>): Promise<T> {
     await this.ensureSha(repoPath, sha)
-    if (existsSync(targetDir)) rmSync(targetDir, { recursive: true, force: true })
-    this.git(repoPath, ['worktree', 'add', '--detach', '--force', targetDir, sha])
-    if (readOnly) setReadOnly(targetDir, true)
-  }
-
-  async removeWorktree(targetDir: string): Promise<void> {
-    if (!existsSync(targetDir)) return
-    try { setReadOnly(targetDir, false) } catch {}
-    // 找到它属于哪个仓库，交给 git 清理登记；找不到就直接删目录。
-    const parent = targetDir.replace(/\/[^/]+$/, '')
+    const directory = mkdtempSync(join(tmpdir(), 'dsh-review-'))
+    const tree = join(directory, 'tree')
+    let added = false
     try {
-      this.git(parent, ['worktree', 'remove', '--force', targetDir])
-    } catch {
-      rmSync(targetDir, { recursive: true, force: true })
+      this.git(repoPath, ['-c', 'core.hooksPath=/dev/null', 'worktree', 'add', '--detach', tree, sha])
+      added = true
+      setReadOnly(tree, true)
+      return await use(tree)
+    } finally {
+      try {
+        if (added) {
+          setReadOnly(tree, false)
+          this.git(repoPath, ['worktree', 'remove', '--force', tree])
+        }
+      } finally {
+        rmSync(directory, { recursive: true, force: true })
+      }
     }
   }
 
@@ -142,21 +156,18 @@ export class GitCli implements VcsPort {
 
 /** 递归设置或恢复写位。只改权限位，不改时间戳。 */
 export function setReadOnly(root: string, readOnly: boolean): void {
-  const mode = readOnly ? 0o555 : 0o755
-  const fileMode = readOnly ? 0o444 : 0o644
   walk(root)
   function walk(path: string): void {
-    let info
-    try { info = statSync(path) } catch { return }
+    const info = lstatSync(path)
+    if (info.isSymbolicLink()) return
+    if (!readOnly && info.isDirectory()) chmodSync(path, (info.mode & 0o777) | 0o700)
     if (info.isDirectory()) {
       for (const entry of readdirSync(path)) {
         if (entry === '.git') continue
         walk(join(path, entry))
       }
-      try { chmodSync(path, mode) } catch {}
-      return
     }
-    try { chmodSync(path, fileMode) } catch {}
+    if (readOnly) chmodSync(path, info.mode & 0o555)
   }
 }
 
