@@ -33,6 +33,7 @@ export interface PipelineState {
   /** PR 是否改动了规则文件；是则生成一条 held 发现。 */
   ruleFilesTouched: string[]
   /** 该 PR 已发布过的指纹及其状态，collect 时载入。 */
+  priorFindingIds?: Map<string, string>
   priorFindings: Map<string, 'open' | 'false-positive' | 'intended' | 'unimportant' | 'resolved' | 'dismissed'>
 
   /** plan 产出。 */
@@ -172,24 +173,21 @@ export async function runPipeline(
     if (!fn) continue
     state.run.cursor = stage
     const waitingReason = await fn(state, deps, preset)
-    await options.afterStage?.(stage, state)
-    if (waitingReason) {
-      state.run.status = 'waiting'
-      state.notes.push(`${stage} 停下等人：${waitingReason}`)
-      return state
-    }
-    if (state.overflow) {
-      state.run.status = 'partial'
-      state.notes.push('预算耗尽，未核实的发现标 unverified，不进入发布')
+    if (deps.signal?.aborted) {
+      state.run.status = 'cancelled'
       finish(state)
       return state
     }
+    if (waitingReason) {
+      state.run.status = 'waiting'
+      state.notes.push(`${stage} 停下等人：${waitingReason}`)
+    }
+    await options.afterStage?.(stage, state)
+    if (waitingReason) return state
   }
-  if (state.gateWaiting.length > 0 && preset.gate) {
-    state.run.status = 'waiting'
-  } else {
-    state.run.status = 'done'
-  }
+  state.run.status = 'done'
+  state.run.partial = state.overflow
+  if (state.overflow) state.notes.push('预算耗尽，未核实的发现标 unverified，不进入发布')
   finish(state)
   return state
 }

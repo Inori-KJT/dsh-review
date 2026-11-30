@@ -20,6 +20,10 @@ export const collect: StageFn = async (state, deps) => {
   const { repoPath } = state
   const { baseSha, headSha, since } = state.run
   state.diff = await deps.vcs.diff(repoPath, since ?? baseSha, headSha)
+  for (const finding of state.findings) {
+    if (finding.status === 'blocking' && finding.carriedStatus === 'blocking' &&
+        state.diff.changedFiles.includes(finding.defectLocation.path)) finding.status = 'stale'
+  }
   if (state.run.pr > 0) {
     const pull = await deps.forge.getPull(state.run.repo, state.run.pr)
     if (pull && (pull.baseSha !== baseSha || pull.headSha !== headSha)) {
@@ -144,8 +148,9 @@ export const dedupe: StageFn = async (state) => {
       introducedByChange: submitted.introducedByChange,
       finderProfile: submitted.finderProfile ?? 'unknown',
       fingerprint,
-      status: sanitized.held ? 'held' : 'candidate',
+      status: (submitted.sanitizedHeld || sanitized.held) ? 'held' : 'candidate',
       evidence: submitted.evidence,
+      reopenedFrom: state.priorFindings.get(fingerprint) === 'resolved' ? state.priorFindingIds?.get(fingerprint) : undefined,
     }))
   }
 
@@ -163,7 +168,7 @@ export const classify: StageFn = async (state) => {
   const diff = state.diff
   const roundSeverities = severitiesForRound(state.run.round)
   for (const finding of state.findings) {
-    if (finding.category === 'review-config-change') continue
+    if (finding.category === 'review-config-change' || finding.carriedFrom) continue
     const inDiff = diff ? diff.hunks.some(hunk =>
       hunk.path === finding.defectLocation.path &&
       finding.defectLocation.startLine >= hunk.newStart - 3 &&
@@ -177,7 +182,7 @@ export const classify: StageFn = async (state) => {
     finding.severity = qualified ? 'pre-existing' : (finding.severity === 'pre-existing' ? 'important' : finding.severity)
 
     if (!roundSeverities.includes(finding.severity === 'pre-existing' ? 'nit' : finding.severity)) {
-      finding.status = 'dismissed'
+      finding.status = 'rejected'
     }
   }
   return undefined
@@ -192,16 +197,16 @@ export const filter: StageFn = async (state) => {
   for (const finding of state.findings) {
     if (finding.status !== 'verified') continue
     if (skipped.has(finding.defectLocation.path)) {
-      finding.status = 'dismissed'
+      finding.status = 'rejected'
       continue
     }
     if (finding.severity === 'nit') {
       nits += 1
-      if (nits > NIT_CAP) finding.status = 'dismissed'
+      if (nits > NIT_CAP) finding.status = 'rejected'
       continue
     }
     // 没有触发条件或错误结果的发现直接丢弃：那类发现不可操作。
-    if (!finding.trigger.trim() || !finding.outcome.trim()) finding.status = 'dismissed'
+    if (!finding.trigger.trim() || !finding.outcome.trim()) finding.status = 'rejected'
   }
   return undefined
 }
@@ -221,6 +226,7 @@ function makeFinding(state: PipelineState, input: {
   fingerprint?: string
   status?: Finding['status']
   evidence?: Array<{ path: string; startLine: number; endLine: number }>
+  reopenedFrom?: string
 }): Finding {
   counter += 1
   const at = new Date(state.startedAt + counter).toISOString()
@@ -241,6 +247,7 @@ function makeFinding(state: PipelineState, input: {
     introducedByChange: input.introducedByChange,
     finderProfile: input.finderProfile,
     status: input.status ?? 'candidate',
+    reopenedFrom: input.reopenedFrom,
     createdAt: at,
     updatedAt: at,
   }

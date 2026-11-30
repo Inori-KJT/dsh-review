@@ -51,6 +51,8 @@ export class FakeVcs implements VcsPort {
     return this.config.files?.[`${sha}:${path}`]
   }
 
+  async isAncestor(): Promise<boolean> { return true }
+
   async withReviewTree<T>(repoPath: string, sha: string, use: (cwd: string) => Promise<T>): Promise<T> {
     const targetDir = `${repoPath}-review-${this.worktrees.length}`
     this.worktrees.push({ sha, targetDir, readOnly: true })

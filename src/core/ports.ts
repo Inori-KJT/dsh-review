@@ -30,6 +30,8 @@ export interface PullSummary {
   baseSha: string
   author: string
   updatedAt: string
+  /** 来自可信平台事件的明确分类。按作者猜测不能证明这是机器人修复。 */
+  changeSource?: 'bot_fix_push' | 'human_push' | 'rebase'
 }
 
 export interface PullDetail extends PullSummary {
@@ -53,6 +55,7 @@ export interface VcsPort {
   blame(repoPath: string, sha: string, path: string): Promise<BlameLine[]>
   readFileAt(repoPath: string, sha: string, path: string): Promise<string | undefined>
   listRuleFiles(repoPath: string, base: string): Promise<string[]>
+  isAncestor(repoPath: string, before: string, head: string): Promise<boolean>
   withReviewTree<T>(repoPath: string, head: string, use: (cwd: string) => Promise<T>): Promise<T>
   /** 预留：V2 的合并候选版本。 */
   buildCandidate(repoPath: string, base: string, prs: number[]): Promise<{ sha: string; conflicts: string[] }>
@@ -109,8 +112,10 @@ export type PriorFindingState = 'open' | 'false-positive' | 'intended' | 'unimpo
 export interface StorePort {
   insertRun(run: Run): Promise<void>
   getRun(runId: string): Promise<Run | undefined>
-  /** 唯一键查询：同一 (仓库, PR, 评审类型, head) 只应有一条运行。 */
-  findRunByHead(repo: string, pr: number, reviewKind: ReviewKind, headSha: string): Promise<Run | undefined>
+  findRunByVersion(repo: string, pr: number, base: string, head: string): Promise<Run | undefined>
+  currentRun(repo: string, pr: number): Promise<Run | undefined>
+  /** 原子保存新记录、旧记录替换关系及需要继续处理的发现。 */
+  recordReview(run: Run, findings: readonly Finding[], supersedes?: string): Promise<void>
   updateRun(run: Run): Promise<void>
   listRuns(filter?: { statuses?: RunStatus[]; limit?: number }): Promise<Run[]>
   /** 熔断用：该 PR 近 24 小时起了几次运行。 */
@@ -122,8 +127,10 @@ export interface StorePort {
   insertFinding(finding: Finding): Promise<void>
   updateFindingStatus(findingId: string, status: Finding['status']): Promise<void>
   listFindings(runId: string): Promise<Finding[]>
-  /** 按指纹查本 PR 上该问题的历史状态。 */
-  priorFindingState(repo: string, pr: number, fingerprint: string): Promise<PriorFindingState | undefined>
+  getFinding(findingId: string): Promise<Finding | undefined>
+  listPriorFindings(repo: string, pr: number, exceptRun: string): Promise<Finding[]>
+  /** 原子记录裁决和对应的发现状态。 */
+  recordFindingFeedback(feedback: Feedback, status: Finding['status']): Promise<void>
 
   insertVote(vote: Vote): Promise<void>
   listVotes(findingId: string): Promise<Vote[]>
@@ -178,6 +185,7 @@ export interface SubmittedFinding {
   confidence: 'high' | 'medium' | 'low'
   /** 产生它的 finder profile，由 find 阶段补入。 */
   finderProfile?: string
+  sanitizedHeld?: boolean
 }
 
 /** 一次核实意见。 */
@@ -186,6 +194,7 @@ export interface SubmittedVerdict {
   verdict: 'stands' | 'rejected' | 'uncertain'
   reproducesOnBase: 'yes' | 'no' | 'unknown'
   evidence?: string
+  resolution?: 'fixed'
 }
 
 export type { RunTarget, ReviewKind }

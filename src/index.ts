@@ -114,7 +114,7 @@ export async function apply(ctx: {
   const trigger = new PollingTrigger({
     forge: deps.forge,
     submit: request => deps.scheduler.submit(request),
-    listRuns: () => deps.store.listRuns({ limit: 500 }),
+    currentRun: (repo, pr) => deps.store.currentRun(repo, pr),
     repoPathFor: repo => config.repos[repo] ?? '',
     targets,
     depth: config.depth ?? 'standard',

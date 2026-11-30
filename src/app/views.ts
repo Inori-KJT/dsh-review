@@ -8,6 +8,7 @@
  */
 import type { Finding, Run, StageExec, Vote } from '../core/model.ts'
 import { reviewDisposition } from '../core/review-disposition.ts'
+import { reviewConclusion } from '../core/review-state.ts'
 
 export interface RunRow {
   run: Run
@@ -122,6 +123,8 @@ export interface RunDetailData {
 /** 运行详情页：阶段导轨、发现表、处置按钮。 */
 export function renderRunDetail(data: RunDetailData): string {
   const { run } = data
+  const runPath = `/review/api/runs/${encodeURIComponent(run.id)}`
+  const conclusion = reviewConclusion(run, data.findings, Object.values(data.votesByFinding).flat())
   const findings = data.findings.length === 0
     ? '<div class="empty">本次没有发现。</div>'
     : `<table>
@@ -129,9 +132,10 @@ export function renderRunDetail(data: RunDetailData): string {
 <tbody>${data.findings.map(finding => findingRow(finding, data)).join('\n')}</tbody></table>`
 
   return page(`${run.repo} #${run.pr}`, `
-<h1>${escapeHtml(run.repo)} #${run.pr} · 第 ${run.round} 轮</h1>
+<h1>${escapeHtml(run.repo)} #${run.pr} · 自动修复 ${run.round} 轮 · 尝试 ${run.attempt ?? 1}</h1>
 <div class="meta">
-  状态 ${escapeHtml(run.status)} · 档位 ${escapeHtml(run.depth)} · 模式 ${escapeHtml(run.mode)} ·
+  状态 ${escapeHtml(run.status)} · 结论 ${escapeHtml(conclusion)} · 触发 ${escapeHtml(run.trigger)} ·
+  档位 ${escapeHtml(run.depth)} · 模式 ${escapeHtml(run.mode)} ·
   base ${escapeHtml(run.baseSha.slice(0, 10))} · head ${escapeHtml(run.headSha.slice(0, 10))}
   ${run.since ? ` · since ${escapeHtml(run.since.slice(0, 10))}` : ''} ·
   会话 ${run.usage.sessions} · 耗时 ${Math.round(run.usage.durationMs / 1000)} 秒
@@ -147,6 +151,11 @@ ${data.notes.length > 0 ? `<h2>运行说明</h2><ul>${data.notes.map(note => `<l
 ${findings}
 
 <h2>操作</h2>
+${run.supersededBy ? `<a href="/review/ui/run?id=${encodeURIComponent(run.supersededBy)}">查看替换本次运行的记录</a>` : ''}
+${run.pr > 0 && !run.supersededBy ? `<form method="post" action="${runPath}/rerun-form"><button type="submit">人工重新评审</button></form>` : ''}
+${run.status === 'done' && run.partial && !run.partialDecision
+  ? `<form method="post" action="${runPath}/accept-partial-form"><input required name="note" placeholder="人工检查及理由"><button type="submit">接受未覆盖范围</button></form>`
+  : ''}
 ${run.status === 'running' || run.status === 'queued'
   ? `<form method="post" action="/review/api/runs/${encodeURIComponent(run.id)}/cancel-form"><button type="submit">取消本次运行</button></form>`
   : '<span class="meta">该运行已结束。</span>'}
@@ -179,15 +188,18 @@ function findingRow(finding: Finding, data: RunDetailData): string {
   const rejected = votes.filter(vote => vote.verdict === 'rejected').length
   const feedback = data.feedbackByFinding[finding.id] ?? []
   const id = encodeURIComponent(finding.id)
-  const actions = [
-    `<form method="post" action="/review/api/findings/${id}/feedback-form"><input type="hidden" name="verdict" value="valid"><button type="submit">成立</button></form>`,
-    `<form method="post" action="/review/api/findings/${id}/feedback-form"><input type="hidden" name="verdict" value="false-positive"><button type="submit">误报</button></form>`,
-    `<form method="post" action="/review/api/findings/${id}/feedback-form"><input type="hidden" name="verdict" value="intended"><button type="submit">有意为之</button></form>`,
-    `<form method="post" action="/review/api/findings/${id}/feedback-form"><input type="hidden" name="verdict" value="unimportant"><button type="submit">不重要</button></form>`,
-  ]
-  if (finding.status === 'held') {
-    actions.push(`<form method="post" action="/review/api/findings/${id}/release-form"><button type="submit">放行</button></form>`)
-  }
+  const actions = ['done', 'waiting', 'needs_human', 'partial'].includes(data.run.status)
+    ? [
+        `<form method="post" action="/review/api/findings/${id}/feedback-form"><input type="hidden" name="verdict" value="valid"><button type="submit">成立</button></form>`,
+        `<form method="post" action="/review/api/findings/${id}/feedback-form">
+          <input required name="note" placeholder="填写理由">
+          <button name="verdict" value="false-positive">误报</button>
+          <button name="verdict" value="intended">有意为之</button>
+          <button name="verdict" value="unimportant">不重要</button>
+          <button name="verdict" value="fixed">已修复</button>
+        </form>`,
+      ]
+    : []
   return `<tr>
   <td class="loc">${escapeHtml(finding.defectLocation.path)}:${finding.defectLocation.startLine}</td>
   <td>${escapeHtml(finding.title)}<br><span class="tag">${escapeHtml(finding.severity)}</span> <span class="tag">${escapeHtml(finding.category)}</span></td>

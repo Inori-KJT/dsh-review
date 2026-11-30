@@ -8,6 +8,7 @@
 import type { PipelineState, StageFn } from '../core/run.ts'
 import { sanitize } from '../core/sanitize.ts'
 import type { Finding } from '../core/model.ts'
+import { reviewDisposition } from '../core/review-disposition.ts'
 
 /** record 模式下任何写操作都必须抛这个，避免误发。 */
 export class NotEnabled extends Error {
@@ -53,8 +54,13 @@ export const publish: StageFn = async (state) => {
       state.notes.push(`${finding.id} 命中脱敏规则 ${combined.hits.map(hit => hit.rule).join(',')}，已扣下`)
       continue
     }
-    finding.status = 'published'
-    state.published.push(finding)
+    const disposition = reviewDisposition(finding, state.votes)
+    if (!disposition) {
+      finding.status = 'unverified'
+      continue
+    }
+    finding.status = disposition
+    if (!finding.carriedFrom) state.published.push(finding)
   }
 
   if (state.run.mode !== 'record') {

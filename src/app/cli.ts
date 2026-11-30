@@ -74,6 +74,7 @@ export interface RunArgs {
   depth?: Depth
   mode?: PublishMode
   wait?: boolean
+  rerun?: boolean
   round?: number
   since?: string
 }
@@ -101,11 +102,13 @@ export async function runOnce(deps: CliDeps, args: RunArgs, repoPath: string): P
     mode: args.mode ?? 'record',
     round: args.round ?? 1,
     trigger: args.pr !== undefined ? 'manual' : 'cli',
+    rerun: args.rerun,
   })
   if (submitted.circuitOpen) return { runId: '', reused: false, status: 'circuit_open' }
   if (args.wait !== false && !submitted.reused) {
     const state = await deps.scheduler.start(submitted.runId)
-    return { runId: submitted.runId, reused: false, status: state?.run.status }
+    const stored = state?.run ?? await deps.store.getRun(submitted.runId)
+    return { runId: submitted.runId, reused: false, status: stored?.status }
   }
   const run = await deps.store.getRun(submitted.runId)
   return { runId: submitted.runId, reused: submitted.reused, status: run?.status }
@@ -121,7 +124,7 @@ export async function runTrigger(deps: CliDeps, input: {
   const trigger = new PollingTrigger({
     forge: deps.forge,
     submit: request => deps.scheduler.submit(request),
-    listRuns: () => deps.store.listRuns({ limit: 500 }),
+    currentRun: (repo, pr) => deps.store.currentRun(repo, pr),
     repoPathFor: repo => input.repoPaths[repo] ?? '',
     targets: input.targets,
     depth: input.depth ?? 'standard',

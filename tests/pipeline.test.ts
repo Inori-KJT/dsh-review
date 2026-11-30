@@ -89,14 +89,16 @@ test('去重：同文件两处相同结论因序号不同而不合并', async ()
 
 // ---------- 3 预算耗尽 ----------
 
-test('预算耗尽：运行变 partial，未核实的标 unverified 且不发布', async () => {
+test('预算耗尽：运行完成但标记部分完成，未核实的发现不发布', async () => {
   const { deps: runDeps } = deps({
     finders: { correctness: [sampleFinding()], security: [] },
     budgetOut: (request: unknown) => (request as { role: string }).role === 'finder',
   })
   const state = await runPipeline(makeState(), runDeps, stageTable)
   assert.equal(state.overflow, true)
-  assert.equal(state.run.status, 'partial')
+  assert.equal(state.run.status, 'done')
+  assert.equal(state.run.partial, true)
+  assert.ok(state.findings.some(finding => finding.status === 'unverified'))
   for (const finding of state.published) {
     assert.notEqual(finding.status, 'unverified')
   }
@@ -134,7 +136,7 @@ test('投票：Nit 一票成立即通过', async () => {
   const { deps: runDeps } = deps({ finders: { correctness: [nit], security: [] } })
   const state = await runPipeline(makeState(), runDeps, stageTable)
   const target = state.findings.find(finding => finding.category === 'correctness')
-  assert.equal(target?.status, 'published')
+  assert.equal(target?.status, 'shown')
 })
 
 test('投票：Important 一票成立时仅作建议', async () => {
@@ -148,7 +150,7 @@ test('投票：Important 一票成立时仅作建议', async () => {
   })
   const state = await runPipeline(makeState({ depth: 'quick' }), runDeps, stageTable)
   const target = state.findings.find(finding => finding.category === 'correctness')
-  assert.equal(target?.status, 'published')
+  assert.equal(target?.status, 'shown')
   assert.equal(reviewDisposition(target!, state.votes), 'shown')
 })
 
@@ -275,7 +277,7 @@ test('第 3 轮：Nit 被丢掉，只留 Important', async () => {
   const nitFinding = correctness.find(finding => finding.severity === 'nit' || finding.title.includes('小'))
   assert.ok(!state.published.some(finding => finding.severity === 'nit'), '第 3 轮不应发布 Nit')
   assert.ok(correctness.length > 0)
-  assert.ok(nitFinding === undefined || nitFinding.status === 'dismissed')
+  assert.ok(nitFinding === undefined || nitFinding.status === 'rejected')
 })
 
 // ---------- 附录增补 ----------

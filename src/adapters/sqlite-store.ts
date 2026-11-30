@@ -2,8 +2,7 @@
  * SQLite 存储。用 Node 内置的 node:sqlite，不引入第三方依赖。
  *
  * 三条设计决定的理由：
- *   1 runs 表对 (repo, pr, review_kind, head_sha) 建唯一索引，
- *     让"同一 head 只评一次"由数据库而不是调用方保证。
+ *   1 保存同一 repo/pr/base/head 的各次尝试，新版本原子替换旧版本。
  *   2 events 只追加不修改，是进度可视化与审计的唯一数据源。
  *   3 findings 带 fingerprint 与 head_sha，使"跨轮次是不是同一个问题"
  *     与"它属于哪个代码版本"可以分别查询。
@@ -12,11 +11,11 @@
  */
 import { DatabaseSync } from 'node:sqlite'
 import type {
-  Feedback, Finding, Run, RunEvent, RunStatus, StageExec, Vote, ReviewKind,
+  Feedback, Finding, Run, RunEvent, RunStatus, StageExec, Vote,
 } from '../core/model.ts'
-import type { PriorFindingState, StorePort } from '../core/ports.ts'
+import type { StorePort } from '../core/ports.ts'
 
-const SCHEMA_VERSION = 1
+const SCHEMA_VERSION = 2
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -46,7 +45,6 @@ CREATE TABLE IF NOT EXISTS runs (
   updated_at TEXT NOT NULL,
   progress TEXT
 );
-CREATE UNIQUE INDEX IF NOT EXISTS runs_identity ON runs(repo, pr, review_kind, head_sha);
 CREATE INDEX IF NOT EXISTS runs_status ON runs(status);
 
 CREATE TABLE IF NOT EXISTS stage_execs (
@@ -134,18 +132,83 @@ export class SqliteStore implements StorePort {
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA busy_timeout = 5000')
     this.db.exec(DDL)
-    this.db.prepare('INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)').run('version', String(SCHEMA_VERSION))
+    const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get()?.value
+    if (Number(version ?? 0) < SCHEMA_VERSION) this.migrate()
   }
 
-  async insertRun(run: Run): Promise<void> {
+  private transaction(action: () => void): void {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      action()
+      this.db.exec('COMMIT')
+    } catch (error) {
+      this.db.exec('ROLLBACK')
+      throw error
+    }
+  }
+
+  private migrate(): void {
+    this.transaction(() => {
+      const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get()?.value
+      if (Number(version ?? 0) >= SCHEMA_VERSION) return
+      this.db.exec(`
+        ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE runs ADD COLUMN superseded_by TEXT;
+        ALTER TABLE runs ADD COLUMN state_meta TEXT NOT NULL DEFAULT '{}';
+        ALTER TABLE findings ADD COLUMN carried_from TEXT;
+        ALTER TABLE findings ADD COLUMN carried_status TEXT;
+        ALTER TABLE votes ADD COLUMN resolution TEXT;
+        UPDATE findings SET status = 'rejected' WHERE status = 'dismissed' AND NOT EXISTS (
+          SELECT 1 FROM feedback WHERE finding_id = findings.id AND actor_type = 'human'
+        );
+        DROP INDEX IF EXISTS runs_identity;
+        WITH numbered AS (
+          SELECT id, row_number() OVER (PARTITION BY repo, pr, base_sha, head_sha ORDER BY rowid) AS number
+          FROM runs
+        )
+        UPDATE runs SET attempt = (SELECT number FROM numbered WHERE numbered.id = runs.id);
+        CREATE UNIQUE INDEX runs_identity ON runs(repo, pr, base_sha, head_sha, attempt);
+        CREATE INDEX runs_pr ON runs(repo, pr);
+        UPDATE runs SET state_meta = json_set(state_meta, '$.legacyRound', round, '$.recordId', (
+          SELECT first.id FROM runs first WHERE first.repo = runs.repo AND first.pr = runs.pr
+            AND first.base_sha = runs.base_sha AND first.head_sha = runs.head_sha AND first.attempt = 1
+        )), round = 0;
+        UPDATE runs AS old SET status = 'superseded', superseded_by = (
+          SELECT newer.id FROM runs newer
+          WHERE newer.repo = old.repo AND newer.pr = old.pr AND newer.rowid > old.rowid
+          ORDER BY newer.rowid DESC LIMIT 1
+        ) WHERE old.pr > 0 AND EXISTS (
+          SELECT 1 FROM runs newer WHERE newer.repo = old.repo AND newer.pr = old.pr AND newer.rowid > old.rowid
+        );
+      `)
+      this.db.prepare('INSERT OR REPLACE INTO schema_meta(key, value) VALUES (?, ?)').run('version', String(SCHEMA_VERSION))
+    })
+  }
+
+  async insertRun(run: Run): Promise<void> { this.writeRun(run) }
+
+  async recordReview(run: Run, findings: readonly Finding[], supersedes?: string): Promise<void> {
+    this.transaction(() => {
+      this.writeRun(run)
+      if (supersedes) {
+        const changed = this.db.prepare(
+          "UPDATE runs SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ? AND superseded_by IS NULL",
+        ).run(run.id, run.updatedAt, supersedes).changes
+        if (!changed) throw new Error('当前评审已更新，请重试')
+      }
+      for (const finding of findings) this.writeFinding(finding)
+    })
+  }
+
+  private writeRun(run: Run): void {
     this.db.prepare(`INSERT INTO runs
       (id, repo, repo_path, pr, review_kind, head_sha, base_sha, since_sha, target, depth, mode, round,
-       status, cursor, config_revision, trigger, usage, created_at, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+       status, cursor, config_revision, trigger, usage, created_at, updated_at, attempt, superseded_by, state_meta)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       run.id, run.repo, run.repoPath, run.pr, run.reviewKind, run.headSha, run.baseSha, run.since ?? null,
       JSON.stringify(run.target), run.depth, run.mode, run.round,
       run.status, run.cursor, run.configRevision, run.trigger, JSON.stringify(run.usage),
-      run.createdAt, run.updatedAt,
+      run.createdAt, run.updatedAt, run.attempt ?? 1, run.supersededBy ?? null, runMetadata(run),
     )
   }
 
@@ -154,18 +217,26 @@ export class SqliteStore implements StorePort {
     return row ? toRun(row) : undefined
   }
 
-  async findRunByHead(repo: string, pr: number, reviewKind: ReviewKind, headSha: string): Promise<Run | undefined> {
+  async findRunByVersion(repo: string, pr: number, base: string, head: string): Promise<Run | undefined> {
     const row = this.db.prepare(
-      'SELECT * FROM runs WHERE repo = ? AND pr = ? AND review_kind = ? AND head_sha = ?',
-    ).get(repo, pr, reviewKind, headSha) as Record<string, unknown> | undefined
+      'SELECT * FROM runs WHERE repo = ? AND pr = ? AND base_sha = ? AND head_sha = ? ORDER BY attempt DESC LIMIT 1',
+    ).get(repo, pr, base, head) as Record<string, unknown> | undefined
+    return row ? toRun(row) : undefined
+  }
+
+  async currentRun(repo: string, pr: number): Promise<Run | undefined> {
+    const row = this.db.prepare(
+      'SELECT * FROM runs WHERE repo = ? AND pr = ? AND superseded_by IS NULL ORDER BY rowid DESC LIMIT 1',
+    ).get(repo, pr) as Record<string, unknown> | undefined
     return row ? toRun(row) : undefined
   }
 
   async updateRun(run: Run): Promise<void> {
     this.db.prepare(`UPDATE runs SET status = ?, cursor = ?, round = ?, depth = ?, mode = ?,
-      usage = ?, updated_at = ? WHERE id = ?`).run(
+      usage = ?, updated_at = ?, state_meta = ? WHERE id = ? AND superseded_by IS NULL
+      AND (status NOT IN ('cancelled', 'paused') OR status = ?)`).run(
       run.status, run.cursor, run.round, run.depth, run.mode,
-      JSON.stringify(run.usage), run.updatedAt, run.id,
+      JSON.stringify(run.usage), run.updatedAt, runMetadata(run), run.id, run.status,
     )
   }
 
@@ -173,8 +244,8 @@ export class SqliteStore implements StorePort {
     const statuses = filter?.statuses
     const limit = filter?.limit ?? 100
     const sql = statuses && statuses.length > 0
-      ? `SELECT * FROM runs WHERE status IN (${statuses.map(() => '?').join(',')}) ORDER BY created_at DESC LIMIT ?`
-      : 'SELECT * FROM runs ORDER BY created_at DESC LIMIT ?'
+      ? `SELECT * FROM runs WHERE status IN (${statuses.map(() => '?').join(',')}) ORDER BY rowid DESC LIMIT ?`
+      : 'SELECT * FROM runs ORDER BY rowid DESC LIMIT ?'
     const params = statuses && statuses.length > 0 ? [...statuses, limit] : [limit]
     const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>
     return rows.map(toRun)
@@ -183,7 +254,7 @@ export class SqliteStore implements StorePort {
   async runsInLast24h(repo: string, pr: number, now: number): Promise<number> {
     const since = new Date(now - 24 * 3_600_000).toISOString()
     const row = this.db.prepare(
-      'SELECT COUNT(*) AS n FROM runs WHERE repo = ? AND pr = ? AND created_at >= ?',
+      "SELECT COUNT(*) AS n FROM runs WHERE repo = ? AND pr = ? AND created_at >= ? AND json_extract(state_meta, '$.stopReason') IS NULL",
     ).get(repo, pr, since) as { n: number } | undefined
     return row?.n ?? 0
   }
@@ -213,18 +284,20 @@ export class SqliteStore implements StorePort {
     }))
   }
 
-  async insertFinding(finding: Finding): Promise<void> {
+  async insertFinding(finding: Finding): Promise<void> { this.writeFinding(finding) }
+
+  private writeFinding(finding: Finding): void {
     this.db.prepare(`INSERT OR REPLACE INTO findings
       (id, run_id, fingerprint, fingerprint_version, head_sha, review_kind, category, severity, title,
        defect_location, trigger_text, outcome_text, causal_evidence, introduced_by_change,
-       finder_profile, finder_session_id, status, reopened_from, created_at, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+       finder_profile, finder_session_id, status, reopened_from, created_at, updated_at, carried_from, carried_status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       finding.id, finding.runId, finding.fingerprint, finding.fingerprintVersion, finding.headSha,
       finding.reviewKind, finding.category, finding.severity, finding.title,
       JSON.stringify(finding.defectLocation), finding.trigger, finding.outcome,
       JSON.stringify(finding.causalEvidence), finding.introducedByChange,
       finding.finderProfile, finding.finderSessionId ?? null, finding.status,
-      finding.reopenedFrom ?? null, finding.createdAt, finding.updatedAt,
+      finding.reopenedFrom ?? null, finding.createdAt, finding.updatedAt, finding.carriedFrom ?? null, finding.carriedStatus ?? null,
     )
   }
 
@@ -238,34 +311,33 @@ export class SqliteStore implements StorePort {
     return rows.map(toFinding)
   }
 
-  async priorFindingState(repo: string, pr: number, fingerprint: string): Promise<PriorFindingState | undefined> {
-    const row = this.db.prepare(`
-      SELECT f.status AS status, fb.verdict AS verdict
-      FROM findings f
-      JOIN runs r ON r.id = f.run_id
-      LEFT JOIN feedback fb ON fb.finding_id = f.id
-      WHERE r.repo = ? AND r.pr = ? AND f.fingerprint = ?
-      ORDER BY f.created_at DESC, fb.at DESC
-      LIMIT 1
-    `).get(repo, pr, fingerprint) as { status: string; verdict: string | null } | undefined
-    if (!row) return undefined
-    if (row.verdict === 'false-positive') return 'false-positive'
-    if (row.verdict === 'intended') return 'intended'
-    if (row.verdict === 'unimportant') return 'unimportant'
-    switch (row.status) {
-      case 'published': return 'open'
-      case 'resolved': return 'resolved'
-      case 'dismissed': return 'dismissed'
-      default: return 'open'
-    }
+  async getFinding(findingId: string): Promise<Finding | undefined> {
+    const row = this.db.prepare('SELECT * FROM findings WHERE id = ?').get(findingId) as Record<string, unknown> | undefined
+    return row ? toFinding(row) : undefined
+  }
+
+  async listPriorFindings(repo: string, pr: number, exceptRun: string): Promise<Finding[]> {
+    const rows = this.db.prepare(`
+      SELECT f.* FROM findings f JOIN runs r ON r.id = f.run_id
+      WHERE r.repo = ? AND r.pr = ? AND r.id != ? ORDER BY r.rowid DESC, f.updated_at DESC
+    `).all(repo, pr, exceptRun) as Array<Record<string, unknown>>
+    return rows.map(toFinding)
+  }
+
+  async recordFindingFeedback(feedback: Feedback, status: Finding['status']): Promise<void> {
+    this.transaction(() => {
+      this.writeFeedback(feedback)
+      this.db.prepare('UPDATE findings SET status = ?, updated_at = ? WHERE id = ?')
+        .run(status, feedback.at, feedback.findingId)
+    })
   }
 
   async insertVote(vote: Vote): Promise<void> {
     this.db.prepare(`INSERT OR REPLACE INTO votes
-      (finding_id, verifier_session_id, verdict, reproduces_on_base, evidence, at)
-      VALUES (?,?,?,?,?,?)`).run(
+      (finding_id, verifier_session_id, verdict, reproduces_on_base, evidence, at, resolution)
+      VALUES (?,?,?,?,?,?,?)`).run(
       vote.findingId, vote.verifierSessionId, vote.verdict, vote.reproducesOnBase,
-      vote.evidence ?? null, vote.at,
+      vote.evidence ?? null, vote.at, vote.resolution ?? null,
     )
   }
 
@@ -275,13 +347,16 @@ export class SqliteStore implements StorePort {
       findingId: String(row.finding_id),
       verifierSessionId: String(row.verifier_session_id),
       verdict: String(row.verdict) as Vote['verdict'],
+      resolution: row.resolution === 'fixed' ? 'fixed' : undefined,
       reproducesOnBase: String(row.reproduces_on_base) as Vote['reproducesOnBase'],
       evidence: row.evidence ? String(row.evidence) : undefined,
       at: String(row.at),
     }))
   }
 
-  async insertFeedback(feedback: Feedback): Promise<void> {
+  async insertFeedback(feedback: Feedback): Promise<void> { this.writeFeedback(feedback) }
+
+  private writeFeedback(feedback: Feedback): void {
     this.db.prepare(`INSERT OR REPLACE INTO feedback
       (finding_id, source, verdict, note, by_who, actor_type, at) VALUES (?,?,?,?,?,?,?)`).run(
       feedback.findingId, feedback.source, feedback.verdict, feedback.note ?? null,
@@ -332,9 +407,21 @@ export class SqliteStore implements StorePort {
   }
 }
 
+function runMetadata(run: Run): string {
+  return JSON.stringify({
+    recordId: run.recordId ?? run.id, legacyRound: run.legacyRound, failures: run.failures, partial: run.partial,
+    partialDecision: run.partialDecision, stopReason: run.stopReason,
+  })
+}
+
 function toRun(row: Record<string, unknown>): Run {
+  const meta = JSON.parse(String(row.state_meta)) as Pick<Run, 'recordId' | 'legacyRound' | 'failures' | 'partial' | 'partialDecision' | 'stopReason'>
   return {
+    ...meta,
     id: String(row.id),
+    recordId: meta.recordId ?? String(row.id),
+    attempt: Number(row.attempt),
+    supersededBy: row.superseded_by ? String(row.superseded_by) : undefined,
     target: JSON.parse(String(row.target)) as Run['target'],
     repo: String(row.repo),
     repoPath: String(row.repo_path),
@@ -375,6 +462,8 @@ function toFinding(row: Record<string, unknown>): Finding {
     finderProfile: String(row.finder_profile),
     finderSessionId: row.finder_session_id ? String(row.finder_session_id) : undefined,
     status: String(row.status) as Finding['status'],
+    carriedFrom: row.carried_from ? String(row.carried_from) : undefined,
+    carriedStatus: (row.carried_status ?? undefined) as Finding['carriedStatus'],
     reopenedFrom: row.reopened_from ? String(row.reopened_from) : undefined,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),

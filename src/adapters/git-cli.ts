@@ -127,6 +127,17 @@ export class GitCli implements VcsPort {
     return text.length > 0 ? text : undefined
   }
 
+  async isAncestor(repoPath: string, before: string, head: string): Promise<boolean> {
+    await this.ensureSha(repoPath, head)
+    try {
+      await this.ensureSha(repoPath, before)
+      this.git(repoPath, ['merge-base', '--is-ancestor', before, head])
+      return true
+    } catch {
+      return false
+    }
+  }
+
   async withReviewTree<T>(repoPath: string, sha: string, use: (cwd: string) => Promise<T>): Promise<T> {
     await this.ensureSha(repoPath, sha)
     const directory = mkdtempSync(join(tmpdir(), 'dsh-review-'))

@@ -40,6 +40,7 @@ class StubForge implements ForgePort {
 interface Ctx {
   server: StartedServer
   store: SqliteStore
+  scheduler: Scheduler
   base: string
   close: () => Promise<void>
 }
@@ -58,7 +59,7 @@ async function setup(options: { runPipeline?: boolean } = {}): Promise<Ctx> {
   })
   const base = new URL(server.url).origin
   return {
-    server, store, base,
+    server, store, scheduler, base,
     close: async () => { await server.close(); await store.close() },
   }
 }
@@ -217,7 +218,7 @@ test('四个处置按钮写入反馈并联动状态', async () => {
     const { runId } = await created.json() as { runId: string }
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const findings = await ctx.store.listFindings(runId)
-      if (findings.length > 0) break
+      if (findings.length > 0 && (await ctx.store.getRun(runId))?.status === 'done') break
       await new Promise(resolveWait => setTimeout(resolveWait, 20))
     }
     const findings = await ctx.store.listFindings(runId)
@@ -227,7 +228,7 @@ test('四个处置按钮写入反馈并联动状态', async () => {
     const feedback = await fetch(await url(ctx, `/review/api/findings/${encodeURIComponent(id)}/feedback`), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ verdict: 'false-positive' }),
+      body: JSON.stringify({ verdict: 'false-positive', note: '有调用侧保证' }),
     })
     assert.equal(feedback.status, 200)
 
@@ -253,7 +254,7 @@ test('非法 verdict 被拒', async () => {
   } finally { await ctx.close() }
 })
 
-test('放行把 held 改成 verified', async () => {
+test('放行要求理由并记录裁决', async () => {
   const ctx = await setup()
   try {
     const created = await fetch(await url(ctx, '/review/api/runs'), {
@@ -263,28 +264,25 @@ test('放行把 held 改成 verified', async () => {
     })
     const { runId } = await created.json() as { runId: string }
     for (let attempt = 0; attempt < 100; attempt += 1) {
-      if ((await ctx.store.listFindings(runId)).length > 0) break
+      if ((await ctx.store.listFindings(runId)).length > 0 && (await ctx.store.getRun(runId))?.status === 'done') break
       await new Promise(resolveWait => setTimeout(resolveWait, 20))
     }
     const id = (await ctx.store.listFindings(runId))[0].id
     await ctx.store.updateFindingStatus(id, 'held')
 
-    const released = await fetch(await url(ctx, `/review/api/findings/${encodeURIComponent(id)}/release`), { method: 'POST' })
+    const released = await fetch(await url(ctx, `/review/api/findings/${encodeURIComponent(id)}/release`), { method: 'POST', body: JSON.stringify({ note: '人工确认预期行为' }) })
     assert.equal(released.status, 200)
     const after = (await ctx.store.listFindings(runId)).find(finding => finding.id === id)
-    assert.equal(after?.status, 'verified')
+    assert.equal(after?.status, 'dismissed')
   } finally { await ctx.close() }
 })
 
-test('取消接口改变运行状态', async () => {
+test('取消接口改变已排队运行状态', async () => {
   const ctx = await setup()
   try {
-    const created = await fetch(await url(ctx, '/review/api/runs'), {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ repo: REPO, pr: 7, depth: 'standard' }),
+    const { runId } = await ctx.scheduler.submit({
+      repo: REPO, pr: 7, repoPath: '/tmp/demo', baseSha: BASE, headSha: HEAD,
     })
-    const { runId } = await created.json() as { runId: string }
     const cancelled = await fetch(await url(ctx, `/review/api/runs/${encodeURIComponent(runId)}/cancel`), { method: 'POST' })
     assert.equal(cancelled.status, 200)
     const run = await ctx.store.getRun(runId)
@@ -300,4 +298,23 @@ test('未知路由返回 404 并回显路径', async () => {
     const body = await response.json() as { error: string }
     assert.match(body.error, /nope/)
   } finally { await ctx.close() }
+})
+
+test('面板人工复审为同一版本创建新尝试，旧尝试不再接受复审请求', async () => {
+  const ctx = await setup()
+  try {
+    const created = await ctx.scheduler.submit({ repo: REPO, pr: 7, repoPath: '/tmp/demo', baseSha: BASE, headSha: HEAD })
+    await ctx.scheduler.start(created.runId)
+    const endpoint = await url(ctx, `/review/api/runs/${created.runId}/rerun`)
+    const response = await fetch(endpoint, { method: 'POST' })
+    assert.equal(response.status, 200)
+    const { runId } = await response.json() as { runId: string }
+    const current = await ctx.store.getRun(runId)
+    assert.equal(current?.recordId, created.runId)
+    assert.equal(current?.attempt, 2)
+    assert.equal((await ctx.store.getRun(created.runId))?.supersededBy, runId)
+    assert.equal((await fetch(endpoint, { method: 'POST' })).status, 409)
+  } finally {
+    await ctx.close()
+  }
 })

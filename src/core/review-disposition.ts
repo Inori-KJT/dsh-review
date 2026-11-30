@@ -13,6 +13,7 @@ export function voteTally(findingId: string, votes: readonly Vote[]): { stands: 
 
 /** 由核实证据推导展示级别。held 继续沿用独立的人工闸门。 */
 export function reviewDisposition(finding: Finding, votes: readonly Vote[]): 'shown' | 'blocking' | undefined {
+  if (finding.status === 'shown' || finding.status === 'blocking') return finding.status
   if (finding.status !== 'verified' && finding.status !== 'published') return undefined
   const { stands, vetoed } = voteTally(finding.id, votes)
   if (vetoed || stands === 0) return undefined

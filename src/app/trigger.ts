@@ -6,9 +6,9 @@
  *
  * 增量重审的规则也在这里：同一 PR 的新 head 触发第 N+1 轮，`since` 取上一轮的 head。
  */
-import type { Depth, PublishMode, ReviewKind, Run } from '../core/model.ts'
+import type { Depth, PublishMode, Run } from '../core/model.ts'
 import type { ForgePort } from '../core/ports.ts'
-import type { SubmitResult } from './scheduler.ts'
+import type { SubmitRequest, SubmitResult } from './scheduler.ts'
 
 export interface TriggerTarget {
   repo: string
@@ -19,21 +19,10 @@ export interface TriggerTarget {
 export interface PollingTriggerOptions {
   forge: ForgePort
   /** 提交入口，注入 Scheduler 的 submit。 */
-  submit: (request: {
-    repo: string
-    pr: number
-    baseSha: string
-    headSha: string
-    repoPath: string
-    since?: string
-    depth?: Depth
-    mode?: PublishMode
-    reviewKind?: ReviewKind
-    round?: number
-    trigger?: Run['trigger']
-  }) => Promise<SubmitResult>
-  /** 查已有运行，用来算轮次与 since。 */
-  listRuns: () => Promise<Run[]>
+  submit: (request: SubmitRequest) => Promise<SubmitResult>
+  /** 查询当前记录，避免在全局历史分页里推断版本。 */
+  currentRun?: (repo: string, pr: number) => Promise<Run | undefined>
+  listRuns?: () => Promise<Run[]>
   /** 每个仓库在本地的克隆路径。 */
   repoPathFor: (repo: string) => string
   targets: TriggerTarget[]
@@ -65,25 +54,22 @@ export class PollingTrigger {
   /** 跑一轮：列出所有开放 PR，只对 head 变了的提交评审。 */
   async pollOnce(): Promise<PollOutcome> {
     const outcome: PollOutcome = { submitted: [], blocked: [], unchanged: 0 }
-    const runs = await this.options.listRuns()
+    const runs = await this.options.listRuns?.() ?? []
 
     for (const target of this.options.targets) {
       const pulls = await this.options.forge.listPulls({ repo: target.repo, state: 'open' })
       for (const pull of pulls) {
         if (pull.headSha.length === 0) continue
-        const history = runs
-          .filter(run => run.repo === target.repo && run.pr === pull.number)
-          .sort((a, b) => a.round - b.round)
-
-        const sameHead = history.find(run => run.headSha === pull.headSha)
-        if (sameHead) {
+        const last = await this.options.currentRun?.(target.repo, pull.number)
+          ?? runs.find(run => run.repo === target.repo && run.pr === pull.number && run.status !== 'superseded')
+        if (last?.baseSha === pull.baseSha && last.headSha === pull.headSha) {
           outcome.unchanged += 1
+          if (last.status === 'queued') await this.options.start?.(last.id)
           continue
         }
-
-        const last = history.at(-1)
-        const round = last ? last.round + 1 : 1
-        const since = last?.headSha
+        const source = !last ? 'pr_opened' : last.baseSha !== pull.baseSha ? 'rebase' : pull.changeSource ?? 'human_push'
+        const round = Math.min(3, (last?.round ?? 0) + Number(source === 'bot_fix_push'))
+        const since = source === 'rebase' ? undefined : last?.headSha
 
         const result = await this.options.submit({
           repo: target.repo,
@@ -96,7 +82,7 @@ export class PollingTrigger {
           mode: this.options.mode ?? 'record',
           reviewKind: 'bug',
           round,
-          trigger: 'poll',
+          trigger: source,
         })
         if (result.circuitOpen) {
           outcome.blocked.push({ repo: target.repo, pr: pull.number, reason: result.reason ?? '熔断' })

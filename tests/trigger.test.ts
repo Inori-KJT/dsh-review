@@ -108,24 +108,24 @@ test('head 未变时不建运行', async () => {
   assert.equal(outcome.unchanged, 1)
 })
 
-test('head 变化时建第 2 轮，且 since 等于上一轮 head', async () => {
+test('人类推送保留修复计数，since 采用上一版本', async () => {
   const forge = new StubForge()
   forge.pulls = [pull(1, 'head-2')]
   const { instance, submitted } = triggerWith({ forge, runs: [runOf({ headSha: 'head-1', round: 1 })] })
   const outcome = await instance.pollOnce()
   assert.equal(submitted.length, 1)
-  assert.equal(outcome.submitted[0].round, 2)
+  assert.equal(outcome.submitted[0].round, 1)
   assert.equal(submitted[0].since, 'head-1', 'since 必须是上一轮的 head')
   assert.equal(submitted[0].headSha, 'head-2')
 })
 
-test('首次见到该 PR 时是第 1 轮，没有 since', async () => {
+test('首次见到该 PR 时是 0 个机器人修复轮次，没有 since', async () => {
   const forge = new StubForge()
   forge.pulls = [pull(9, 'head-9')]
   const { instance, submitted } = triggerWith({ forge, runs: [] })
   await instance.pollOnce()
   assert.equal(submitted.length, 1)
-  assert.equal(submitted[0].round, 1)
+  assert.equal(submitted[0].round, 0)
   assert.equal(submitted[0].since, undefined)
 })
 
@@ -149,9 +149,9 @@ test('多个 PR 各自独立计轮次', async () => {
   })
   const outcome = await instance.pollOnce()
   const byPr = new Map(outcome.submitted.map(item => [item.pr, item]))
-  assert.equal(byPr.get(1)?.round, 2)
+  assert.equal(byPr.get(1)?.round, 1)
   assert.equal(byPr.get(1)?.since, 'a1')
-  assert.equal(byPr.get(2)?.round, 2)
+  assert.equal(byPr.get(2)?.round, 1)
 })
 
 test('熔断被拦下时不报成已提交', async () => {

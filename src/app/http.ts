@@ -11,10 +11,13 @@
  */
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 
-import type { Depth, Finding, PublishMode, Run } from '../core/model.ts'
+import type { Depth, PublishMode, Run, Verdict } from '../core/model.ts'
 import { reviewDisposition } from '../core/review-disposition.ts'
 import type { ForgePort, StorePort } from '../core/ports.ts'
-import type { Scheduler } from './scheduler.ts'
+import { ReviewStateError, type Scheduler } from './scheduler.ts'
+import { reviewConclusion } from '../core/review-state.ts'
+
+const panelActor = { type: 'human', name: 'panel-user' } as const
 import {
   renderMessage, renderRunDetail, renderRunsPage,
   type RunDetailData, type RunRow, type StageRow,
@@ -136,6 +139,7 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
         if (!detail) { respondJson(response, 404, { error: 'not found' }); return }
         respondJson(response, 200, {
           run: detail.run,
+          conclusion: reviewConclusion(detail.run, detail.findings, Object.values(detail.votesByFinding).flat()),
           stages: detail.stages.map(stage => ({ stage: stage.stage, status: stage.status, attempt: stage.attempt, sessions: stage.sessionCount })),
           findings: detail.findings.map(finding => ({
             id: finding.id, path: finding.defectLocation.path, line: finding.defectLocation.startLine,
@@ -175,52 +179,50 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
         return
       }
 
-      // ---------- 发现的放行与扣下 ----------
-      const releaseMatch = /^\/review\/api\/findings\/([^/]+)\/release(-form)?$/.exec(path)
-      if (method === 'POST' && releaseMatch) {
-        const id = decodeURIComponent(releaseMatch[1])
-        await deps.store.updateFindingStatus(id, 'verified')
-        if (releaseMatch[2]) { redirect(response, '/review/ui'); return }
-        respondJson(response, 200, { ok: true, status: 'verified' })
+      const rerunMatch = /^\/review\/api\/runs\/([^/]+)\/rerun(-form)?$/.exec(path)
+      if (method === 'POST' && rerunMatch) {
+        const source = await deps.store.getRun(decodeURIComponent(rerunMatch[1]))
+        if (!source || source.pr === 0) throw new ReviewStateError(404, '未找到 PR 审查')
+        const result = await createRun(deps, {
+          repo: source.repo, pr: source.pr, depth: source.depth, mode: source.mode, expectedRunId: source.id,
+        })
+        if (rerunMatch[2]) { redirect(response, `/review/ui/run?id=${encodeURIComponent(result.runId)}`); return }
+        respondJson(response, 200, result)
         return
       }
 
-      // ---------- 四个处置按钮 ----------
-      const feedbackMatch = /^\/review\/api\/findings\/([^/]+)\/feedback(-form)?$/.exec(path)
+      const partialMatch = /^\/review\/api\/runs\/([^/]+)\/accept-partial(-form)?$/.exec(path)
+      if (method === 'POST' && partialMatch) {
+        const id = decodeURIComponent(partialMatch[1])
+        const body = partialMatch[2] ? parseForm(await readBody(request)) : parseJson(await readBody(request))
+        await deps.scheduler.acceptPartial(id, String(body.note ?? ''), panelActor)
+        if (partialMatch[2]) { redirect(response, `/review/ui/run?id=${encodeURIComponent(id)}`); return }
+        respondJson(response, 200, { ok: true })
+        return
+      }
+
+      const feedbackMatch = /^\/review\/api\/findings\/([^/]+)\/(feedback|release)(-form)?$/.exec(path)
       if (method === 'POST' && feedbackMatch) {
         const id = decodeURIComponent(feedbackMatch[1])
-        const body = feedbackMatch[2] ? parseForm(await readBody(request)) : parseJson(await readBody(request))
-        const verdict = String(body.verdict ?? '')
-        const allowed = ['valid', 'false-positive', 'intended', 'unimportant']
-        if (!allowed.includes(verdict)) {
-          respondJson(response, 400, { error: `verdict 必须是 ${allowed.join('/')}` })
-          return
+        const body = feedbackMatch[3] ? parseForm(await readBody(request)) : parseJson(await readBody(request))
+        const verdict = feedbackMatch[2] === 'release' ? 'intended' : String(body.verdict ?? '')
+        if (!['valid', 'false-positive', 'intended', 'unimportant', 'fixed'].includes(verdict)) {
+          throw new ReviewStateError(400, '未知的人工裁决')
         }
-        await deps.store.insertFeedback({
-          findingId: id,
-          source: 'panel',
-          verdict: verdict as 'valid' | 'false-positive' | 'intended' | 'unimportant',
-          note: body.note ? String(body.note) : undefined,
-          by: 'panel-user',
-          actorType: 'human',
-          at: new Date(now()).toISOString(),
-        })
-        // 处置与状态联动：误报与不重要把发现关掉，成立保持已核实。
-        const status: Finding['status'] = verdict === 'valid' ? 'verified' : 'dismissed'
-        await deps.store.updateFindingStatus(id, status)
-        if (feedbackMatch[2]) { redirect(response, '/review/ui'); return }
+        const status = await deps.scheduler.adjudicate(id, verdict as Verdict, String(body.note ?? ''), panelActor)
+        if (feedbackMatch[3]) { redirect(response, '/review/ui'); return }
         respondJson(response, 200, { ok: true, status })
         return
       }
 
       respondJson(response, 404, { error: `没有这个路由: ${method} ${path}` })
     } catch (error) {
-      respondJson(response, 500, { error: String((error as Error)?.message ?? error) })
+      respondJson(response, error instanceof ReviewStateError ? error.status : 500, { error: String((error as Error)?.message ?? error) })
     }
   }
 }
 
-async function createRun(deps: HttpDeps, input: { repo: string; pr: number; depth: Depth; mode: PublishMode }) {
+async function createRun(deps: HttpDeps, input: { repo: string; pr: number; depth: Depth; mode: PublishMode; expectedRunId?: string }) {
   // 面板只给仓库与 PR 号；base/head 必须从平台取，不能猜。
   const pull = await deps.forge.getPull(input.repo, input.pr)
   if (!pull) throw new Error(`找不到 PR ${input.repo}#${input.pr}`)
@@ -233,6 +235,8 @@ async function createRun(deps: HttpDeps, input: { repo: string; pr: number; dept
     depth: input.depth,
     mode: input.mode,
     trigger: 'manual',
+    rerun: Boolean(input.expectedRunId),
+    expectedRunId: input.expectedRunId,
   })
   // 发起后立即推进；面板每 5 秒刷新，因此不必等它跑完。
   if (!submitted.reused && submitted.runId) {
@@ -246,9 +250,10 @@ async function runsPageData(deps: HttpDeps, now: () => number) {
   const rows: RunRow[] = []
   for (const run of runs) {
     const findings = await deps.store.listFindings(run.id)
-    rows.push({ run, findingCount: findings.length, heldCount: findings.filter(finding => finding.status === 'held').length })
+    rows.push({ run, findingCount: findings.length, heldCount: findings.filter(finding => ['held', 'awaiting_adjudication', 'blocking', 'stale'].includes(finding.status)).length })
   }
-  const waiting = rows.filter(row => row.run.status === 'waiting' || row.heldCount > 0)
+  const waiting = rows.filter(row => row.run.status !== 'superseded' && (['waiting', 'needs_human', 'failed'].includes(row.run.status) ||
+    (row.run.partial && !row.run.partialDecision) || row.heldCount > 0))
   const running = rows.filter(row => !waiting.includes(row) && (row.run.status === 'running' || row.run.status === 'queued'))
   const finished = rows.filter(row => !waiting.includes(row) && !running.includes(row))
   return {

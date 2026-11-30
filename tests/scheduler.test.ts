@@ -44,14 +44,6 @@ function buildFakes(config: {
 }
 
 /** 一个总是抛错的 AgentRunner，用来模拟"运行到一半进程没了"。 */
-class ThrowingRunner implements AgentRunner {
-  readonly calls: string[] = []
-  async run<T>(request: AgentRunnerRequest<T>): Promise<AgentRunnerResult<T>> {
-    this.calls.push(request.profile)
-    throw new Error('模拟进程中断')
-  }
-}
-
 function request(overrides: Partial<{ headSha: string; depth: 'quick' | 'standard' }> = {}) {
   return {
     repo: REPO,
@@ -97,20 +89,15 @@ test('不同 head 会新建运行', async () => {
 test('中断后重启从同一阶段继续，不从头重跑', async () => {
   const path = tempStorePath()
   const storeA = new SqliteStore(path)
-  const fakesA = workers({ finders: { correctness: [sampleFinding({ severity: 'nit' })], security: [] } })
-  const broken = new ThrowingRunner()
-  const schedulerA = new Scheduler({ store: storeA, deps: { vcs: fakesA.vcs, forge: fakesA.forge, agents: broken }, table: stageTable })
-
+  const fake = workers()
+  const schedulerA = new Scheduler({ store: storeA, deps: fake, table: stageTable })
   const { runId } = await schedulerA.submit(request({ depth: 'quick' }))
-  await assert.rejects(
-    () => schedulerA.start(runId),
-    /模拟进程中断/,
-    '第一次推进应当在 find 阶段抛错，模拟进程中断',
-  )
-
-  const interrupted = await storeA.getRun(runId)
-  assert.equal(interrupted?.status, 'running', `中断后状态应仍是 running，实际 ${interrupted?.status}`)
-  assert.equal(interrupted?.cursor, 'plan', `中断时应停在 find 之前，cursor 应为 plan，实际 ${interrupted?.cursor}`)
+  // 模拟进程在 plan 检查点提交后、find 执行前退出。模型异常走另外的失败重试测试。
+  const interrupted = (await storeA.getRun(runId))!
+  await storeA.updateRun({ ...interrupted, status: 'running', cursor: 'find' })
+  await storeA.saveProgress(runId, JSON.stringify({
+    diff: sampleDiff(), baseRules: { present: [] }, selectedPaths: sampleDiff().changedFiles,
+  }))
   const eventsBefore = await storeA.listEvents(runId)
   assert.ok(eventsBefore.some(event => event.type === 'run.created'))
   await storeA.close()
@@ -181,7 +168,7 @@ test('取消传到 AgentRunner：find 之后不再起核实会话', async () => 
 
 // ---------- 熔断 ----------
 
-test('同一 PR 24 小时内第六次起熔断，不新建运行', async () => {
+test('同一 PR 的第七次自动评审被熔断并留下人工接管记录', async () => {
   const store = new SqliteStore(tempStorePath())
   const { vcs, forge, agents } = workers()
   let clock = 1_800_000_000_000
@@ -191,14 +178,15 @@ test('同一 PR 24 小时内第六次起熔断，不新建运行', async () => {
     nextId: (() => { let n = 0; return () => `run-${++n + clock}` })(),
   })
   for (let index = 0; index < 6; index += 1) {
-    const result = await scheduler.submit(request({ headSha: `sha-${index}` }))
+    const result = await scheduler.submit({ ...request({ headSha: `sha-${index}` }), trigger: 'human_push' })
     assert.equal(result.circuitOpen ?? false, false, `第 ${index + 1} 次不应熔断`)
     clock += 1000
   }
-  const blocked = await scheduler.submit(request({ headSha: 'sha-final' }))
+  const blocked = await scheduler.submit({ ...request({ headSha: 'sha-final' }), trigger: 'human_push' })
   assert.equal(blocked.circuitOpen, true, '第七次应熔断')
   assert.match(String(blocked.reason), /24 小时内/)
-  assert.equal((await store.listRuns()).length, 6)
+  assert.equal((await store.listRuns()).length, 7)
+  assert.equal((await store.getRun(blocked.runId))?.status, 'needs_human')
   await store.close()
 })
 

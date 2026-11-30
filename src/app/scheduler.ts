@@ -3,16 +3,21 @@
  *
  * 三条规则，全部可被测试验证：
  *   1 任何状态变化都先写库再写一条事件，界面与 HTTP 只能发请求，不能直接改状态。
- *   2 同一 (仓库, PR, 评审类型, head) 只有一条运行。重复提交返回既有运行，不新建。
+ *   2 以仓库、PR、base 和 head 标识审查记录。人工重审在原记录下增加尝试。
  *   3 重启后从库里读 cursor 与已落库的发现，从该阶段继续，不从头重跑。
  *
  * 取消不是"杀进程"，而是给该运行置一个信号；阶段与适配器读到它就地停下，
  * 已提交的结果保留，运行记 cancelled。这样取消本身也是可审计的。
  */
-import type { Depth, Finding, PublishMode, ReviewKind, Run, RunStatus, StageId, Vote } from '../core/model.ts'
-import type { ForgePort, PriorFindingState, StorePort } from '../core/ports.ts'
+import { randomUUID } from 'node:crypto'
+import type { ActorType, Depth, Finding, PublishMode, ReviewConclusion, ReviewKind, Run, StageId, Verdict, Vote } from '../core/model.ts'
+import type { ForgePort, StorePort } from '../core/ports.ts'
 import { newRun, runPipeline, type PipelineState, type RunDeps, type StageTable } from '../core/run.ts'
-import { invariantCircuitBreaker, invariantOneRunPerHead } from '../core/invariants.ts'
+import { invariantCircuitBreaker, MAX_ROUNDS } from '../core/invariants.ts'
+import { blockingState, reviewConclusion } from '../core/review-state.ts'
+import { sanitize } from '../core/sanitize.ts'
+import { isTerminal } from '../core/model.ts'
+import { nextStage } from '../core/pipeline.ts'
 
 export interface SubmitRequest {
   repo: string
@@ -25,6 +30,9 @@ export interface SubmitRequest {
   mode?: PublishMode
   reviewKind?: ReviewKind
   round?: number
+  configRevision?: number
+  rerun?: boolean
+  expectedRunId?: string
   trigger?: Run['trigger']
 }
 
@@ -50,6 +58,14 @@ interface Controller {
   aborted: boolean
 }
 
+export class ReviewStateError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
 export class Scheduler {
   private readonly store: StorePort
   private readonly deps: Omit<RunDeps, 'signal'>
@@ -61,7 +77,7 @@ export class Scheduler {
   private readonly controllers = new Map<string, Controller>()
   private readonly active = new Set<string>()
   private readonly paused = new Set<string>()
-  private seq = 0
+  private mutations: Promise<unknown> = Promise.resolve()
 
   constructor(options: SchedulerOptions) {
     this.store = options.store
@@ -70,52 +86,141 @@ export class Scheduler {
     this.table = options.table
     this.maxConcurrent = options.maxConcurrent ?? 4
     this.now = options.now ?? (() => Date.now())
-    this.nextId = options.nextId ?? (() => `run-${(this.seq += 1).toString().padStart(4, '0')}-${this.now()}`)
+    this.nextId = options.nextId ?? (() => `run-${randomUUID()}`)
   }
 
-  /** 提交一次评审请求。重复的 head 返回既有运行；24 小时内超过六次则熔断。 */
-  async submit(request: SubmitRequest): Promise<SubmitResult> {
-    const reviewKind = request.reviewKind ?? 'bug'
-    const existing = await this.store.findRunByHead(request.repo, request.pr, reviewKind, request.headSha)
-    const duplicate = invariantOneRunPerHead(existing?.id)
-    if (!duplicate.allowed) return { runId: existing!.id, reused: true, reason: duplicate.reason }
+  private mutate<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.mutations.then(operation)
+    this.mutations = result.catch(() => {})
+    return result
+  }
 
-    const recent = await this.store.runsInLast24h(request.repo, request.pr, this.now())
-    const breaker = invariantCircuitBreaker(recent)
-    if (!breaker.allowed) return { runId: '', reused: false, circuitOpen: true, reason: breaker.reason }
+  /** 同一版本的自动请求去重，人工重审共用 recordId 并增加 attempt。 */
+  submit(request: SubmitRequest): Promise<SubmitResult> {
+    return this.mutate(async () => {
+      const { repo, pr, baseSha, headSha } = request
+      const existing = await this.store.findRunByVersion(repo, pr, baseSha, headSha)
+      const before = pr > 0 ? await this.store.currentRun(repo, pr) : undefined
+      if (request.expectedRunId && before?.id !== request.expectedRunId) throw new ReviewStateError(409, '当前版本已变化')
+      if (request.rerun && request.trigger !== 'manual') throw new Error('只接受人工显式重审')
+      if (existing && !request.rerun && (!before || before.id === existing.id)) {
+        return { runId: existing.id, reused: true }
+      }
 
-    const state = newRun({
-      id: this.nextId(),
-      target: { kind: 'pr', repo: request.repo, pr: request.pr },
-      repoPath: request.repoPath,
-      repo: request.repo,
-      pr: request.pr,
-      baseSha: request.baseSha,
-      headSha: request.headSha,
-      since: request.since,
-      depth: request.depth ?? 'standard',
-      mode: request.mode ?? 'record',
-      reviewKind,
-      round: request.round ?? 1,
-      trigger: request.trigger ?? 'manual',
-      now: this.now(),
+      let trigger = request.trigger ?? 'manual'
+      if (trigger === 'poll') trigger = before ? 'human_push' : 'pr_opened'
+      const automatic = ['pr_opened', 'bot_fix_push', 'human_push', 'rebase'].includes(trigger)
+      let since = pr === 0 ? request.since : undefined
+      if (automatic && before && trigger !== 'rebase') {
+        if (before.baseSha !== baseSha || !await this.deps.vcs.isAncestor(request.repoPath, before.headSha, headSha).catch(() => false)) {
+          trigger = 'rebase'
+        } else if (before.status === 'done' && !before.partial) {
+          since = before.headSha
+        }
+      }
+      const priorRound = before?.round ?? 0
+      const round = trigger === 'bot_fix_push' ? Math.min(priorRound + 1, MAX_ROUNDS) : priorRound
+      const repairLimit = trigger === 'bot_fix_push' && priorRound >= MAX_ROUNDS
+      const circuit = automatic ? invariantCircuitBreaker(await this.store.runsInLast24h(repo, pr, this.now())) : undefined
+      const stopReason = repairLimit ? 'repair_limit' : circuit?.allowed === false ? 'daily_limit'
+        : existing && automatic ? 'old_version' : undefined
+
+      const state = newRun({
+        id: this.nextId(), target: { kind: 'pr', repo, pr }, repoPath: request.repoPath,
+        repo, pr, baseSha, headSha, since, depth: request.depth ?? 'standard',
+        mode: request.mode ?? 'record', reviewKind: request.reviewKind ?? 'bug',
+        round, trigger, configRevision: request.configRevision ?? before?.configRevision, now: this.now(),
+      })
+      const run = state.run
+      run.recordId = existing?.recordId ?? existing?.id ?? run.id
+      run.attempt = (existing?.attempt ?? 0) + 1
+      run.failures = 0
+      run.stopReason = stopReason
+      run.status = stopReason ? 'needs_human' : 'queued'
+      const carried = before ? await this.carryFindings(before, run) : []
+      await this.store.recordReview(run, carried, before?.id)
+      if (before) {
+        const controller = this.controllers.get(before.id)
+        if (controller) controller.aborted = true
+        await this.event(before.id, 'run.superseded', { by: run.id })
+      }
+      await this.event(run.id, 'run.created', { repo, pr, base: baseSha, head: headSha, trigger, round, stopReason })
+      return { runId: run.id, reused: false, ...(stopReason ? {
+        circuitOpen: stopReason === 'daily_limit',
+        reason: stopReason === 'repair_limit' ? '机器人修复轮次已用完' : circuit?.reason ?? '历史版本重新出现，需要人工重新评审',
+      } : {}) }
     })
-    state.run.status = 'queued'
-    await this.store.insertRun(state.run)
-    await this.event(state.run.id, 'run.created', { repo: request.repo, pr: request.pr, head: request.headSha })
-    return { runId: state.run.id, reused: false }
   }
 
-  /** 推进一次运行，从库里的 cursor 开始。 */
-  async start(runId: string): Promise<PipelineState | undefined> {
-    return this.advance(runId)
+  private async carryFindings(before: Run, next: Run): Promise<Finding[]> {
+    const carried: Finding[] = []
+    for (const finding of await this.store.listFindings(before.id)) {
+      const status = blockingState(finding, await this.store.listVotes(finding.id))
+      if (!status) continue
+      const stale = status === 'blocking' && (
+        finding.status === 'stale' || before.baseSha !== next.baseSha || next.trigger === 'rebase' ||
+        (!next.since && before.headSha !== next.headSha)
+      )
+      carried.push({
+        ...finding, id: `${next.id}:carry:${finding.fingerprint}`, runId: next.id, headSha: next.headSha,
+        status: stale ? 'stale' : status, carriedStatus: status, carriedFrom: finding.id,
+        createdAt: next.createdAt, updatedAt: next.updatedAt,
+      })
+    }
+    return carried
+  }
+
+  /** 门禁查询由当前版本和发现推导，拒绝读取过期版本的通过结论。 */
+  async conclusion(repo: string, pr: number, base: string, head: string): Promise<ReviewConclusion> {
+    const run = await this.store.currentRun(repo, pr)
+    if (!run || run.baseSha !== base || run.headSha !== head) return 'missing'
+    const data = await this.inspect(run.id)
+    const current = await this.store.currentRun(repo, pr)
+    if (current?.id !== run.id) return 'missing'
+    return reviewConclusion(data.run, data.findings, data.votes)
+  }
+
+  async start(runId: string, from?: StageId): Promise<PipelineState | undefined> {
+    if (this.active.has(runId) || this.paused.has(runId)) return undefined
+    if (this.active.size >= this.maxConcurrent) {
+      await this.event(runId, 'run.queued', { active: this.active.size })
+      return undefined
+    }
+    this.active.add(runId)
+    try {
+      for (;;) {
+        const run = await this.store.getRun(runId)
+        if (!run || isTerminal(run.status) || this.paused.has(runId)) return undefined
+        try {
+          return await this.advance(run, from)
+        } catch (error) {
+          const latest = await this.store.getRun(runId)
+          if (!latest || isTerminal(latest.status) || latest.status === 'paused') return undefined
+          latest.failures = (latest.failures ?? 0) + 1
+          latest.status = latest.failures >= 3 ? 'failed' : 'queued'
+          latest.updatedAt = new Date(this.now()).toISOString()
+          await this.store.updateRun(latest)
+          const message = sanitize(error instanceof Error ? error.message : String(error)).text.slice(0, 1000)
+          await this.event(runId, latest.status === 'failed' ? 'run.failed' : 'run.retry', {
+            attempt: latest.failures, cursor: latest.cursor, message,
+          })
+          if (latest.status === 'failed') return undefined
+          await new Promise(resolve => setTimeout(resolve, 50 * 2 ** (latest.failures! - 1)))
+        }
+      }
+    } finally {
+      this.active.delete(runId)
+      this.controllers.delete(runId)
+    }
   }
 
   /** 暂停。已落库的进度保留，恢复时从 cursor 继续。 */
   async pause(runId: string): Promise<void> {
-    this.paused.add(runId)
     const run = await this.store.getRun(runId)
-    if (!run) return
+    if (!run || isTerminal(run.status)) return
+    this.paused.add(runId)
+    const controller = this.controllers.get(runId)
+    if (controller) controller.aborted = true
     run.status = 'paused'
     run.updatedAt = new Date(this.now()).toISOString()
     await this.store.updateRun(run)
@@ -128,7 +233,7 @@ export class Scheduler {
     if (controller) controller.aborted = true
     else this.controllers.set(runId, { aborted: true })
     const run = await this.store.getRun(runId)
-    if (!run) return
+    if (!run || isTerminal(run.status)) return
     run.status = 'cancelled'
     run.updatedAt = new Date(this.now()).toISOString()
     await this.store.updateRun(run)
@@ -138,7 +243,7 @@ export class Scheduler {
   /** 从指定阶段重跑。已落库的阶段记录保留，新增 attempt。 */
   async rerunFrom(runId: string, stage: StageId): Promise<PipelineState | undefined> {
     await this.event(runId, 'run.rerun', { from: stage })
-    return this.advance(runId, stage)
+    return this.start(runId, stage)
   }
 
   /**
@@ -151,7 +256,7 @@ export class Scheduler {
     for (const run of candidates) {
       await this.event(run.id, 'run.resumed', { cursor: run.cursor })
       this.controllers.delete(run.id)
-      await this.advance(run.id)
+      await this.start(run.id)
       resumed.push(run.id)
     }
     return resumed
@@ -166,15 +271,10 @@ export class Scheduler {
     return { run, findings, votes, stages: await this.store.listStages(runId), events: await this.store.listEvents(runId) }
   }
 
-  private async advance(runId: string, from?: StageId): Promise<PipelineState | undefined> {
-    const run = await this.store.getRun(runId)
-    if (!run) return undefined
-    if (run.status === 'cancelled' || run.status === 'done' || run.status === 'needs_human') return undefined
-    if (this.paused.has(runId)) return undefined
-    if (this.active.size >= this.maxConcurrent) {
-      await this.event(runId, 'run.queued', { active: this.active.size })
-      return undefined
-    }
+  private async advance(run: Run, from?: StageId): Promise<PipelineState | undefined> {
+    const runId = run.id
+    const controller: Controller = this.controllers.get(runId) ?? { aborted: false }
+    this.controllers.set(runId, controller)
 
     // 恢复：把已落库的发现与投票读回内存态，避免重跑之前的阶段。
     const persistedFindings = await this.store.listFindings(runId)
@@ -195,8 +295,9 @@ export class Scheduler {
       trigger: run.trigger,
       now: this.now(),
     })
-    state.run.cursor = from ?? run.cursor
-    state.run.status = 'running'
+    Object.assign(state.run, run, { cursor: from ?? run.cursor, status: 'running' })
+    state.startedAt = Date.parse(run.createdAt)
+    await this.store.updateRun(state.run)
     state.findings = persistedFindings
     // 恢复 collect / plan 的产物，否则从 plan 起会认为"没有 diff"而停下。
     const progress = await this.store.loadProgress(runId)
@@ -206,6 +307,9 @@ export class Scheduler {
         if (saved.diff) state.diff = saved.diff
         if (saved.baseRules) state.baseRules = saved.baseRules
         if (saved.intent) state.intent = saved.intent
+        if (saved.used) state.used = saved.used
+        if (saved.submitted) state.submitted = saved.submitted
+        state.overflow = saved.overflow ?? false
         state.ruleFilesTouched = saved.ruleFilesTouched ?? []
         state.oversized = saved.oversized ?? false
         state.selectedPaths = saved.selectedPaths ?? []
@@ -218,21 +322,19 @@ export class Scheduler {
     }
     await this.loadPriorFindings(state)
 
-    const controller: Controller = this.controllers.get(runId) ?? { aborted: false }
-    this.controllers.set(runId, controller)
-    this.active.add(runId)
-
     try {
       // 阶段执行记录：每次尝试一行，重跑就是 attempt 递增，旧行不覆盖。
       const attempts = new Map<string, number>()
       for (const exec of await this.store.listStages(runId)) {
         attempts.set(exec.stage, Math.max(attempts.get(exec.stage) ?? 0, exec.attempt))
       }
-      let previousUsed = { sessions: 0, turns: 0, elapsedMs: 0 }
+      let previousUsed = { ...state.used }
       const forge = this.forgeForRun?.(run.mode) ?? this.deps.forge
       const result = await runPipeline(state, { ...this.deps, forge, signal: controller }, this.table, {
         from: from ?? run.cursor,
         afterStage: async (stage, current) => {
+          if (controller.aborted) return
+          if (current.run.status !== 'waiting') current.run.cursor = nextStage(current.run.depth, stage) ?? stage
           await this.persist(current)
           const attempt = (attempts.get(stage) ?? 0) + 1
           attempts.set(stage, attempt)
@@ -242,7 +344,7 @@ export class Scheduler {
             turns: current.used.turns - previousUsed.turns,
             durationMs: Math.max(0, current.used.elapsedMs - previousUsed.elapsedMs),
           }
-          previousUsed = { sessions: current.used.sessions, turns: current.used.turns, elapsedMs: current.used.elapsedMs }
+          previousUsed = { ...current.used }
           const sessionIds = current.findings
             .map(finding => finding.finderSessionId)
             .filter((id): id is string => typeof id === 'string')
@@ -259,18 +361,31 @@ export class Scheduler {
           await this.event(runId, 'stage.done', { stage, attempt, status: current.run.status, usage: delta })
         },
       })
+      const latest = await this.store.getRun(runId)
+      if (latest?.status === 'superseded' || latest?.status === 'paused') return undefined
+      if (controller.aborted) result.run.status = 'cancelled'
       await this.persist(result)
       await this.event(runId, 'run.finished', { status: result.run.status, notes: result.notes })
       return result
+    } catch (error) {
+      const latest = await this.store.getRun(runId)
+      if (!controller.aborted && latest && !isTerminal(latest.status) && latest.status !== 'paused') {
+        const progress = await this.store.loadProgress(runId)
+        let saved: Partial<PipelineState> = {}
+        try { if (progress) saved = JSON.parse(progress) as Partial<PipelineState> } catch {}
+        await this.store.saveProgress(runId, JSON.stringify({ ...saved, used: state.used }))
+      }
+      throw error
     } finally {
-      this.active.delete(runId)
+      this.controllers.delete(runId)
     }
   }
 
   /** 把内存态写回库。发现与投票按主键覆盖，因此可重复调用。 */
   private async persist(state: PipelineState): Promise<void> {
     state.run.updatedAt = new Date(this.now()).toISOString()
-    await this.store.updateRun(state.run)
+    for (const finding of state.findings) await this.store.insertFinding(finding)
+    for (const vote of state.votes) await this.store.insertVote(vote)
     await this.store.saveProgress(state.run.id, JSON.stringify({
       diff: state.diff,
       baseRules: state.baseRules,
@@ -280,21 +395,68 @@ export class Scheduler {
       selectedPaths: state.selectedPaths,
       skippedPaths: state.skippedPaths,
       notes: state.notes,
+      used: state.used,
+      overflow: state.overflow,
+      submitted: state.submitted,
     }))
-    for (const finding of state.findings) {
-      await this.store.insertFinding(finding)
-    }
-    for (const vote of state.votes) {
-      await this.store.insertVote(vote)
-    }
+    await this.store.updateRun(state.run)
   }
 
   private async loadPriorFindings(state: PipelineState): Promise<void> {
-    const fingerprints = new Set(state.findings.map(finding => finding.fingerprint))
-    for (const fingerprint of fingerprints) {
-      const prior = await this.store.priorFindingState(state.run.repo, state.run.pr, fingerprint)
-      if (prior) state.priorFindings.set(fingerprint, prior as PriorFindingState)
+    state.priorFindingIds = new Map()
+    for (const finding of await this.store.listPriorFindings(state.run.repo, state.run.pr, state.run.id)) {
+      if (state.priorFindings.has(finding.fingerprint)) continue
+      if (finding.status === 'dismissed' || finding.status === 'resolved' || ['published', 'shown', 'blocking', 'held', 'stale', 'awaiting_adjudication'].includes(finding.status)) {
+        const status = finding.status === 'resolved' && finding.headSha !== state.run.headSha ? 'resolved'
+          : finding.status === 'dismissed' ? 'dismissed' : 'open'
+        state.priorFindings.set(finding.fingerprint, status)
+        state.priorFindingIds.set(finding.fingerprint, finding.id)
+      }
     }
+  }
+
+  adjudicate(findingId: string, verdict: Verdict, note: string, actor: { type: ActorType; name: string }): Promise<Finding['status']> {
+    return this.mutate(async () => {
+      const finding = await this.store.getFinding(findingId)
+      const run = finding && await this.store.getRun(finding.runId)
+      if (!finding || !run) throw new ReviewStateError(404, '未找到发现')
+      if (run.status === 'superseded' || this.active.has(run.id) || !['done', 'waiting', 'needs_human', 'partial'].includes(run.status)) {
+        throw new ReviewStateError(409, '只能处置当前已完成的审查发现')
+      }
+      if (actor.type !== 'human' && !(actor.type === 'developer_agent' && verdict === 'declined')) {
+        throw new ReviewStateError(403, '该操作需要人工裁决')
+      }
+      const reason = sanitize(note.trim()).text
+      if (verdict !== 'valid' && !reason) throw new ReviewStateError(400, '请填写理由')
+      const valid = ['valid', 'false-positive', 'intended', 'unimportant', 'fixed', 'declined']
+      if (!valid.includes(verdict)) throw new ReviewStateError(400, '未知裁决')
+      if (verdict === 'declined' && !blockingState(finding, await this.store.listVotes(finding.id))) {
+        throw new ReviewStateError(409, '只有待处理的阻断项可请求裁决')
+      }
+      const status = verdict === 'valid' ? (finding.status === 'awaiting_adjudication' ? 'blocking' : finding.status) : verdict === 'fixed' ? 'resolved'
+        : verdict === 'declined' ? 'awaiting_adjudication' : 'dismissed'
+      const at = new Date(this.now()).toISOString()
+      await this.store.recordFindingFeedback({
+        findingId, source: actor.type === 'human' ? 'panel' : 'pr_reply', verdict, note: reason.slice(0, 2000),
+        by: actor.name, actorType: actor.type, at,
+      }, status)
+      await this.event(run.id, 'finding.adjudicated', { findingId, status, verdict })
+      return status
+    })
+  }
+
+  acceptPartial(runId: string, note: string, actor: { type: ActorType; name: string }): Promise<void> {
+    return this.mutate(async () => {
+      const run = await this.store.getRun(runId)
+      if (!run) throw new ReviewStateError(404, '未找到审查运行')
+      if (actor.type !== 'human') throw new ReviewStateError(403, '需要人工裁决')
+      if (!note.trim()) throw new ReviewStateError(400, '请填写理由')
+      if (run.status !== 'done' || !run.partial) throw new ReviewStateError(409, '当前审查没有待裁决的预算缺口')
+      const at = new Date(this.now()).toISOString()
+      run.partialDecision = { by: actor.name, note: sanitize(note.trim()).text.slice(0, 2000), at }
+      await this.store.updateRun(run)
+      await this.event(run.id, 'run.partialAccepted', { by: actor.name })
+    })
   }
 
   private async event(runId: string, type: string, payload: Record<string, unknown>): Promise<void> {

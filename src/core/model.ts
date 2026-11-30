@@ -32,6 +32,7 @@ export type RunStatus =
   | 'done'
   | 'failed'
   | 'cancelled'
+  | 'superseded'
 
 /** 单个阶段每次尝试的状态。重跑就是新增一个 attempt，不覆盖旧的。 */
 export type StageStatus = 'pending' | 'running' | 'done' | 'failed' | 'cancelled'
@@ -56,6 +57,9 @@ export type FindingStatus =
   | 'unverified'
   | 'held'
   | 'published'
+  | 'shown'
+  | 'blocking'
+  | 'awaiting_adjudication'
   | 'resolved'
   | 'stale'
   | 'dismissed'
@@ -73,7 +77,7 @@ export type ReviewKind = 'bug' | 'security' | 'integration'
 export type Depth = 'quick' | 'standard' | 'deep'
 
 /** 处置结论，四个按钮。 */
-export type Verdict = 'valid' | 'false-positive' | 'intended' | 'unimportant'
+export type Verdict = 'valid' | 'false-positive' | 'intended' | 'unimportant' | 'fixed' | 'declined'
 
 /** 操作者身份。unknown 是默认值：不在名单里的账号一律不按人算。 */
 export type ActorType = 'human' | 'developer_agent' | 'review_agent' | 'system' | 'unknown'
@@ -124,6 +128,9 @@ export interface Finding {
   status: FindingStatus
   /** 已解决后又被重新发现时，指向旧发现。 */
   reopenedFrom?: string
+  carriedFrom?: string
+  /** 旧阻断在 stale 阶段沿用。 */
+  carriedStatus?: 'blocking' | 'held' | 'awaiting_adjudication'
   createdAt: string
   updatedAt: string
 }
@@ -136,6 +143,7 @@ export interface Vote {
   /** 问题在 base 版本上是否同样成立。必填。 */
   reproducesOnBase: 'yes' | 'no' | 'unknown'
   evidence?: string
+  resolution?: 'fixed'
   at: string
 }
 
@@ -157,7 +165,10 @@ export interface Usage {
   durationMs: number
 }
 
-/** 一次运行。唯一键是 (repo, pr, reviewKind, headSha)。 */
+export type ReviewTrigger = 'pr_opened' | 'bot_fix_push' | 'human_push' | 'rebase' | 'manual'
+export type ReviewConclusion = 'pass' | 'needs_fix' | 'needs_human' | 'review_failed' | 'missing'
+
+/** 一个审查尝试。相同 repo/pr/base/head 的人工重审共享 recordId。 */
 export interface Run {
   id: string
   target: RunTarget
@@ -177,7 +188,15 @@ export interface Run {
   /** 当前阶段，重启后从这里继续。 */
   cursor: StageId
   configRevision: number
-  trigger: 'poll' | 'manual' | 'cli' | 'self-review'
+  trigger: ReviewTrigger | 'poll' | 'cli' | 'self-review'
+  recordId?: string
+  attempt?: number
+  legacyRound?: number
+  failures?: number
+  supersededBy?: string
+  partial?: boolean
+  partialDecision?: { by: string; note: string; at: string }
+  stopReason?: 'repair_limit' | 'daily_limit' | 'old_version'
   usage: Usage
   createdAt: string
   updatedAt: string
@@ -217,7 +236,7 @@ export const deny = (code: string, reason: string): InvariantVerdict => ({ allow
 
 /** 运行是否已经停在终态，终态不再接受新的推进请求。 */
 export const isTerminal = (status: RunStatus): boolean =>
-  ['done', 'failed', 'cancelled', 'partial', 'needs_human', 'circuit_open'].includes(status)
+  ['done', 'failed', 'cancelled', 'partial', 'needs_human', 'circuit_open', 'superseded'].includes(status)
 
 /** 发现是否已经不该再出现在任何输出里。 */
 export const isSuppressed = (finding: Pick<Finding, 'status'>): boolean =>

@@ -124,7 +124,7 @@ test('S1：真实 Git 缺陷三次回放，按编号核实并区分展示与阻�
     assert.equal(candidates.length, 2)
     const dispositions = []
     for (const finding of candidates) {
-      assert.equal(finding.status, 'published')
+      assert.equal(finding.status, depth === 'quick' ? 'shown' : 'blocking')
       const votes = await store.listVotes(finding.id)
       assert.equal(votes.length, depth === 'quick' ? 1 : 2)
       assert.ok(votes.every(vote => vote.findingId === finding.id && vote.verdict === 'stands'))
@@ -180,7 +180,9 @@ test('S1：会话失败或取消后均回收真实 Git worktree', async t => {
       table: stageTable, nextId: () => cause })
     runId = (await scheduler.submit({ ...f.request, pr: cause === 'failure' ? 7 : 0, depth: 'quick' })).runId
     if (cause === 'failure') {
-      await assert.rejects(scheduler.start(runId), /fixture session failure/)
+      assert.equal(await scheduler.start(runId), undefined)
+      assert.equal((await store.getRun(runId))?.status, 'failed')
+      assert.equal(paths.length, 3)
     } else assert.equal((await scheduler.start(runId))?.run.status, 'cancelled')
     assert.ok(paths.length > 0 && paths.every(path => !existsSync(path)))
     f.assertClean()

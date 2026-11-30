@@ -10,7 +10,7 @@ import { verifySessionsNeeded, mayStartSession, charge } from '../core/budget.ts
 import type { SubmittedFinding, SubmittedVerdict } from '../core/ports.ts'
 import type { Finding } from '../core/model.ts'
 import { voteTally } from '../core/review-disposition.ts'
-import { sanitize } from '../core/sanitize.ts'
+import { sanitize, sanitizeFinding } from '../core/sanitize.ts'
 
 const FINDER_SUBMIT_SCHEMA = {
   type: 'object',
@@ -38,6 +38,7 @@ const VERIFIER_SUBMIT_SCHEMA = {
     verdict: { type: 'string', enum: ['stands', 'rejected', 'uncertain'] },
     reproducesOnBase: { type: 'string', enum: ['yes', 'no', 'unknown'] },
     evidence: { type: 'string' },
+    resolution: { type: 'string', enum: ['fixed'] },
   },
 }
 
@@ -98,9 +99,26 @@ export const find: StageFn = async (state, deps, preset) => {
         signal: deps.signal,
       })
       if (deps.signal?.aborted) break
-      if (result.ended === 'error') throw new Error(`find：${profile} 会话失败`)
       state.used = charge(state.used, { ...result.usage, sessions: 1 })
-      for (const item of result.items.slice(0, FINDER_MAX_ITEMS)) collected.push({ ...item, finderProfile: profile })
+      if (result.ended === 'error') throw new Error(`find：${profile} 会话失败`)
+      for (const item of result.items.slice(0, FINDER_MAX_ITEMS)) {
+        if (!item || typeof item.path !== 'string' || !Number.isInteger(item.line) || item.line < 1 ||
+            typeof item.title !== 'string' || typeof item.trigger !== 'string' || typeof item.outcome !== 'string' ||
+            !['correctness', 'security'].includes(item.category) || !['important', 'nit'].includes(item.severity)) continue
+        const path = sanitize(item.path)
+        const evidenceInput = Array.isArray(item.evidence) ? item.evidence : []
+        const evidence = evidenceInput.filter(location =>
+          location && typeof location.path === 'string' && Number.isInteger(location.startLine) &&
+          Number.isInteger(location.endLine) && location.startLine > 0 && location.endLine >= location.startLine,
+        ).map(location => ({ path: sanitize(location.path).text, startLine: location.startLine, endLine: location.endLine }))
+        const safe = sanitizeFinding({ title: item.title, trigger: item.trigger, outcome: item.outcome,
+          evidence: evidenceInput.map(location => typeof location?.path === 'string' ? location.path : '').join(' ') })
+        collected.push({
+          ...safe.redacted, path: path.text, line: item.line, category: item.category, severity: item.severity,
+          introducedByChange: ['yes', 'no'].includes(item.introducedByChange) ? item.introducedByChange : 'unknown',
+          confidence: item.confidence, evidence, finderProfile: profile, sanitizedHeld: safe.held || !path.clean,
+        })
+      }
       if (result.ended === 'budget') {
         state.overflow = true
         state.notes.push(`find：${profile} 会话超出自身预算，已收下已提交部分`)
@@ -117,8 +135,12 @@ export const find: StageFn = async (state, deps, preset) => {
 
 export const verify: StageFn = async (state, deps, preset) => {
   if (!preset.verify) return undefined
-  const pending = state.findings.filter(finding => finding.status === 'candidate')
+  const pending = state.findings.filter(f => f.status === 'candidate' || f.status === 'stale')
   if (pending.length === 0) return undefined
+  if (state.overflow) {
+    applyVerdicts(state)
+    return undefined
+  }
   const byPath = new Map<string, Finding[]>()
   for (const finding of pending) {
     const path = finding.defectLocation.path
@@ -140,9 +162,9 @@ export const verify: StageFn = async (state, deps, preset) => {
       const findingIds = batch.map(f => f.id)
       const result = await deps.agents.run<SubmittedVerdict>({
         role: 'verifier', profile, cwd, readOnlyTools, findingIds,
-        prompt: `独立核实触发条件、代码路径和影响。检查 base 上是否也成立，证据不足则选 uncertain。使用给定 findingId，每条最多提交一次。\n${context}\n待核实发现：${JSON.stringify(batch.map(f => ({
+        prompt: `独立核实触发条件、代码路径和影响。检查 base 上是否也成立，证据不足则选 uncertain。使用给定 findingId，每条最多提交一次。旧阻断项只有确认本提交确实修复并提供代码证据时，才能用 rejected 加 resolution: fixed；证据不足保留旧阻断。\n${context}\n待核实发现：${JSON.stringify(batch.map(f => ({
           findingId: f.id, title: f.title, location: f.defectLocation, severity: f.severity,
-          trigger: f.trigger, outcome: f.outcome,
+          trigger: f.trigger, outcome: f.outcome, status: f.status,
         })))}`,
         readBaseFile: path => deps.vcs.readFileAt(state.repoPath, state.run.baseSha, path),
         submit: {
@@ -155,8 +177,8 @@ export const verify: StageFn = async (state, deps, preset) => {
         signal: deps.signal,
       })
       if (deps.signal?.aborted) return
-      if (result.ended === 'error') throw new Error(`verify：${profile} 会话失败`)
       state.used = charge(state.used, { ...result.usage, sessions: 1 })
+      if (result.ended === 'error') throw new Error(`verify：${profile} 会话失败`)
       const seen = new Set(state.votes.filter(v => v.verifierSessionId === result.sessionId).map(v => v.findingId))
       for (const submitted of result.items) {
         if (!findingIds.includes(submitted.findingId) || seen.has(submitted.findingId)) continue
@@ -167,6 +189,8 @@ export const verify: StageFn = async (state, deps, preset) => {
           findingId: submitted.findingId, verifierSessionId: result.sessionId, verdict: submitted.verdict,
           reproducesOnBase: submitted.reproducesOnBase,
           evidence: typeof submitted.evidence === 'string' ? sanitize(submitted.evidence.slice(0, 2000)).text : undefined,
+          resolution: submitted.resolution === 'fixed' && submitted.verdict === 'rejected' &&
+            typeof submitted.evidence === 'string' && submitted.evidence.trim() ? 'fixed' : undefined,
           at: new Date().toISOString(),
         })
       }
@@ -176,6 +200,7 @@ export const verify: StageFn = async (state, deps, preset) => {
       }
     }
 
+    if (batches.length > sessionBudget) state.notes.push('verify：部分批次超出核实席位')
     for (const batch of batches.slice(0, sessionBudget)) {
       if (deps.signal?.aborted || state.overflow) break
       const reason = mayStartSession(preset.limits, state.used)
@@ -192,9 +217,16 @@ export const verify: StageFn = async (state, deps, preset) => {
     const candidates = pending.filter(f => f.status === 'verified' && f.severity === 'important' &&
       voteTally(f.id, state.votes).stands === 1)
     for (let index = 0; index < preset.limits.extraVoteSessions && candidates.length > 0; index += 1) {
-      if (deps.signal?.aborted || state.overflow || mayStartSession(preset.limits, state.used)) break
+      if (deps.signal?.aborted || state.overflow) break
+      const reason = mayStartSession(preset.limits, state.used)
+      if (reason) {
+        state.overflow = true
+        state.notes.push(`verify：${reason}，未完成独立加票`)
+        break
+      }
       await vote(candidates.splice(0, preset.limits.verifyBatchSize), 'verifier-second')
     }
+    if (batches.length > sessionBudget) state.overflow = true
     applyVerdicts(state)
   })
   return undefined
@@ -203,6 +235,13 @@ export const verify: StageFn = async (state, deps, preset) => {
 /** 核实状态与阻断资格分开。没有可靠肯定票的结果不发布。 */
 export function applyVerdicts(state: PipelineState): void {
   for (const finding of state.findings) {
+    if (finding.status === 'stale') {
+      const votes = state.votes.filter(v => v.findingId === finding.id)
+      if (!votes.some(v => v.verdict === 'stands') && votes.some(v => v.resolution === 'fixed')) {
+        finding.status = 'resolved'
+      }
+      continue
+    }
     if (finding.status !== 'candidate' && finding.status !== 'verified') continue
     const { stands, vetoed } = voteTally(finding.id, state.votes)
     finding.status = vetoed ? 'rejected' : stands > 0 ? 'verified' : 'unverified'
