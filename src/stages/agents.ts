@@ -103,7 +103,7 @@ export const find: StageFn = async (state, deps, preset) => {
       }
       const result = await deps.agents.run<SubmittedFinding>({
         role: 'finder', profile, cwd, readOnlyTools,
-        prompt: `${criteria[profile]} 用 submit_finding 提交。\n${context}`,
+        prompt: `${criteria[profile]} 每项缺陷用 submit_finding 描述实际错误行为。检查完成且没有缺陷时调用 finish_without_findings 并结束。修复正确、符合验收条件、无异常均属零项。\n${context}`,
         readBaseFile: path => deps.vcs.readFileAt(state.repoPath, state.run.baseSha, path),
         submit: { name: 'submit_finding', schema: FINDER_SUBMIT_SCHEMA, max: FINDER_MAX_ITEMS },
         budget: { maxTurns: preset.limits.finderTurns, maxMs: preset.limits.finderMs },
@@ -173,7 +173,7 @@ export const verify: StageFn = async (state, deps, preset) => {
       const findingIds = batch.map(f => f.id)
       const result = await deps.agents.run<SubmittedVerdict>({
         role: 'verifier', profile, cwd, readOnlyTools, findingIds,
-        prompt: `独立核实触发条件、代码路径和影响。检查 base 上是否也成立，证据不足则选 uncertain。使用给定 findingId，每条最多提交一次。旧阻断项只有确认本提交确实修复并提供代码证据时，才能用 rejected 加 resolution: fixed；证据不足保留旧阻断。\n${context}\n待核实发现：${JSON.stringify(batch.map(f => ({
+        prompt: `独立核实触发条件、代码路径和影响。stands 需要能举出导致不良后果的具体情形。候选只描述正确行为或修复成功时选 rejected。检查 base 上是否也成立，证据不足则选 uncertain。使用给定 findingId，每条最多提交一次。旧阻断项只有确认本提交确实修复并提供代码证据时，才能用 rejected 加 resolution: fixed；证据不足保留旧阻断。\n${context}\n待核实发现：${JSON.stringify(batch.map(f => ({
           findingId: f.id, title: f.title, location: f.defectLocation, severity: f.severity,
           trigger: f.trigger, outcome: f.outcome, status: f.status,
         })))}`,

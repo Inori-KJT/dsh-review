@@ -328,3 +328,27 @@ test('S1 工具隔离：base、head 和仓内搜索只读，投票校验批次�
   const result = await running
   assert.deepEqual(result.items.map(item => (item as { findingId: string }).findingId), ['finding-b', 'finding-a'])
 })
+
+test('S6 F1 finder 可明确交零项，不能同时声明零项和提交发现', async () => {
+  const root = tempTree()
+  for (const cleanFirst of [true, false]) {
+    const agent = new FakeAgent('clean-' + cleanFirst)
+    const result = runner(agent).instance.run(request(root))
+    try {
+      await new Promise(done => setTimeout(done, 20))
+      const clean = agent.registry.get('finish_without_findings')
+      const submit = agent.registry.get('submit_finding')!
+      assert.ok(clean, '检查者需要明确的零发现出口')
+      if (cleanFirst) {
+        clean.execute({})
+        assert.throws(() => submit.execute({ title: 'contradiction' }), /零项/)
+      } else {
+        submit.execute({ title: 'real finding' })
+        assert.throws(() => clean.execute({}), /已有发现/)
+      }
+    } finally {
+      agent.finish()
+    }
+    assert.equal((await result).items.length, cleanFirst ? 0 : 1)
+  }
+})

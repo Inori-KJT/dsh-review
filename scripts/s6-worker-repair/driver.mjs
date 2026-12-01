@@ -1,5 +1,5 @@
 // DSH test plugin. The two stores, native SA delivery, DSH session and Git worktree are real.
-// The local pull and deterministic boundary reviewer implement the fixture side of this test.
+// Live mode reads the GitCode PR, reviews it with native DSH sessions and pushes the checked Worker edit.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
@@ -13,12 +13,13 @@ import { GitCli } from '../../src/adapters/git-cli.ts'
 import { Scheduler } from '../../src/app/scheduler.ts'
 import { startServer } from '../../src/app/http.ts'
 import { stageTable } from '../../src/stages/index.ts'
+import { gitcodeCase } from './gitcode-case.mjs'
+import { DshAgentRunner, DEFAULT_READ_ONLY_TOOLS } from '../../src/adapters/dsh-agent-runner.ts'
 import { reviewIntent } from '../../src/core/review-intent.ts'
 
 export const name = 's6-worker-repair'
 export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry']
 const file = 'eligibility.mjs'
-const repo = 'fixture/checkout', pr = 42
 const original = 'export function qualifies(amount, minimum) {\n  return minimum <= amount\n}\n'
 const broken = original.replace('minimum <= amount', 'amount > minimum')
 const allowedSource = /^export function qualifies\(amount, minimum\) \{\n  return (?:amount|minimum) (?:>=|<=|>|<|===|!==) (?:minimum|amount)\n\}\n?$/
@@ -40,17 +41,29 @@ async function run(ctx, folder) {
     '-c', 'commit.gpgsign=false', '-c', 'user.name=S6 fixture', '-c', 'user.email=s6@example.invalid', ...args], { encoding: 'utf8' }).trim()
   git('init', '-q')
   const commit = title => { git('add', '--', file); git('commit', '-qm', title); return git('rev-parse', 'HEAD') }
-  writeFileSync(join(dir, file), original)
-  const base = commit('Inclusive minimum')
-  writeFileSync(join(dir, file), broken)
-  const head = commit('Introduce regression')
+  const liveFolder = process.env.S6_GITCODE_CASE
+  const live = liveFolder ? await gitcodeCase(liveFolder) : undefined
+  const repo = live?.repo ?? 'fixture/checkout', pr = live?.pr ?? 42
+  let base, head
+  if (live) {
+    live.prepare(git)
+    base = live.base
+    head = live.head
+  } else {
+    writeFileSync(join(dir, file), original)
+    base = commit('Inclusive minimum')
+    writeFileSync(join(dir, file), broken)
+    head = commit('Introduce regression')
+  }
   const before = await boundaries(git('show', head + ':' + file))
   assert.deepEqual(before, [false, false, true])
-  const pull = { number: pr, baseSha: base, headSha: head, title: 'Preserve inclusive minimum',
+  const pull = live ? await live.forge.getPull(repo, pr) : { number: pr, baseSha: base, headSha: head, title: 'Preserve inclusive minimum',
     description: '## 验收条件\n大于或等于门槛即符合，小于门槛不符合。', isOpen: true, author: 'author-bot', updatedAt: '' }
-  const forge = new FakeForge({ details: { [pr]: pull } })
-  forge.publicationLogin = async () => 'review-bot'
-  const agents = { async run(request) {
+  const forge = live?.forge ?? new FakeForge({ details: { [pr]: pull } })
+  if (!live) forge.publicationLogin = async () => 'review-bot'
+  const agents = live ? new DshAgentRunner(ctx, {
+    finderPreset: 's6-review', verifierPreset: 's6-review', readOnlyTools: DEFAULT_READ_ONLY_TOOLS,
+  }) : { async run(request) {
     const results = await boundaries(readFileSync(join(request.cwd, file), 'utf8'))
     const ok = results.every((value, i) => value === expected[i])
     const result = await new FakeAgentRunner({ finders: { correctness: ok ? [] : [sampleFinding({ path: file, line: 2,
@@ -60,8 +73,9 @@ async function run(ctx, folder) {
         reproducesOnBase: 'no', ...(ok ? { resolution: 'fixed' } : {}), evidence: file + ':2' })) }).run(request)
     return { ...result, sessionId: randomUUID() }
   } }
-  const db = new SqliteStore(join(folder, 'dr.sqlite'))
-  const scheduler = new Scheduler({ store: db, table: stageTable, deps: { forge, vcs: new GitCli(), agents } })
+  const db = new SqliteStore(join(liveFolder ?? folder, 'dr.sqlite'))
+  const scheduler = new Scheduler({ store: db, table: stageTable, deps: { forge, vcs: new GitCli(), agents },
+    ...(live ? { forgeForRun: mode => forge.forRun(mode) } : {}) })
   const token = randomUUID()
   const http = await startServer({ store: db, scheduler, forge, operatorToken: randomUUID(), port: 0,
     findingsAccess: { repositories: new Set([repo]), token }, repoPathFor: () => dir })
@@ -71,9 +85,10 @@ async function run(ctx, folder) {
     const review = async (sha, prior) => {
       const { runId } = await scheduler.submit({ repo, pr, baseSha: base, headSha: sha, repoPath: dir,
         mode: 'comment', ...(prior ? { since: prior, trigger: 'bot_fix_push' } : {}) })
-      const state = await scheduler.start(runId)
-      assert.equal(state?.run.status, 'done')
-      return { runId, ...(await scheduler.gateConclusion(repo, pr, base, sha, reviewIntent(pull))) }
+      const existing = await db.currentRun(repo, pr)
+      if (existing?.status !== 'done') await scheduler.start(runId)
+      assert.equal((await db.currentRun(repo, pr))?.status, 'done')
+      return { runId, ...(await scheduler.gateConclusion(repo, pr, base, sha, reviewIntent(await forge.getPull(repo, pr)))) }
     }
     const first = await review(head)
     assert.equal(first.conclusion, 'needs_fix', JSON.stringify((await scheduler.inspect(first.runId)).findings.map(f => [f.status, f.title])))
@@ -127,11 +142,11 @@ async function run(ctx, folder) {
     executorHost.engine = engine
     effects.start()
     Object.assign(process.env, { DSH_REVIEW_WORKER_ORIGIN: new URL(http.url).origin, DSH_REVIEW_WORKER_REPOSITORY: 'gitcode:' + repo,
-      DSH_REVIEW_BOT_LOGIN: 'review-bot', DSH_REVIEW_FINDINGS_TOKEN: token })
-    const platformPull = { number: pr, html_url: url, user: { login: pull.author }, state: 'open',
+      DSH_REVIEW_BOT_LOGIN: await forge.publicationLogin(), DSH_REVIEW_FINDINGS_TOKEN: token })
+    const platformPull = live ? await live.platformPull() : { number: pr, html_url: url, user: { login: pull.author }, state: 'open',
       head: { sha: head, repo: { full_name: repo }, ref: 'agent/eligibility' }, base: { sha: base } }
     await syncReview({ deployment: { repository: repo, github: { platform: 'gitcode', login: pull.author } },
-      commands: { withSignal: () => ({ api: async () => platformPull }) },
+      commands: { withSignal: () => ({ api: live ? live.platformPull : async () => platformPull }) },
       atomic: work => store.atomic(work), threads: { get: key => store.threads.get(key), describe: (key, value) => store.threads.describe(key, value) },
       tickets: { open: () => store.tickets.open(), reviewNote: (...args) => engine.note(...args) } }, platformPull)
     await effects.idle()
@@ -144,13 +159,14 @@ async function run(ctx, folder) {
     const fixed = commit('Apply Worker repair')
     const after = await boundaries(git('show', fixed + ':' + file))
     assert.deepEqual(after, expected)
-    pull.headSha = fixed
+    if (live) await live.push(git, fixed)
+    else pull.headSha = fixed
     const old = await fetch(new URL('/review/api/findings?' + new URLSearchParams({ repo, pr: String(pr), head }), http.url),
       { headers: { authorization: 'Bearer ' + token } })
     assert.equal(old.status, 409)
     const second = await review(fixed, head)
     assert.equal(second.conclusion, 'pass')
-    return { platform: 'local fixture', ticket: id, sessionId, finding: item.id, reads, edits: edits.length,
+    return { platform: live ? 'GitCode' : 'local fixture', pr, ticket: id, sessionId, finding: item.id, reads, edits: edits.length,
       base, head, fixed, before, after, initialReview: first, staleHTTP: old.status, finalReview: second }
   } finally {
     await effects.drain()

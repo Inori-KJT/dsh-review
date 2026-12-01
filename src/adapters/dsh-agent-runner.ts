@@ -225,6 +225,24 @@ export class DshAgentRunner implements AgentRunner {
           }))
         }
 
+        let declaredClean = false
+        if (request.role === 'finder') {
+          disposers.push(tools.register({
+            name: 'finish_without_findings',
+            description: '已检查完本次分配的范围且没有可报告的缺陷。返回后结束会话。',
+            parameters: { type: 'object', additionalProperties: false, properties: {} },
+            output: {
+              schema: { type: 'object', properties: { count: { type: 'integer' } } },
+              render: () => [{ type: 'text', text: '零项已记录，检查结束。' }],
+            },
+            execute: () => {
+              if (items.length) throw new Error('本会话已有发现')
+              declaredClean = true
+              return { count: 0 }
+            },
+          }))
+        }
+
         // 4 提交工具：结构化入口，参数由适配器再校验一遍。
         disposers.push(tools.register({
           name: request.submit.name,
@@ -237,6 +255,7 @@ export class DshAgentRunner implements AgentRunner {
             render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
           },
           execute: args => {
+            if (declaredClean) throw new Error('本会话已声明零项')
             if (items.length >= request.submit.max) {
               throw new Error(`已达本次上限 ${request.submit.max} 条`)
             }
