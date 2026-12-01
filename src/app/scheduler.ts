@@ -197,6 +197,20 @@ export class Scheduler {
     return { conclusion }
   }
 
+  /** Worker 只读取已完成的当前审查。与提交和裁决串行获取本地快照。 */
+  workerReview(repo: string, pr: number, base: string, head: string, intent: ReviewIntent, observedRunId: string | undefined) {
+    return this.mutate(async () => {
+      const run = await this.store.currentRun(repo, pr)
+      if (run?.id !== observedRunId) return { state: 'stale_review' as const }
+      if (!run || run.headSha !== head || run.baseSha !== base) return { state: 'pending' as const }
+      if (['queued', 'running', 'paused'].includes(run.status)) return { state: 'pending' as const }
+      if (run.status !== 'done') return { state: 'unavailable' as const, runStatus: run.status }
+      if (!sameReviewIntent(await this.reviewedIntent(run.id), intent)) return { state: 'stale_requirements' as const }
+      return { state: 'ready' as const, runId: run.id, partial: Boolean(run.partial),
+        findings: await this.store.listFindings(run.id) }
+    })
+  }
+
   private async reviewedIntent(runId: string): Promise<ReviewIntent | undefined> {
     const progress = await this.store.loadProgress(runId)
     const intent = progress ? (JSON.parse(progress) as Partial<PipelineState>).intent : undefined

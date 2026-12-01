@@ -15,10 +15,15 @@ interface GateDeps {
   scheduler: Pick<Scheduler, 'gateConclusion'>
 }
 
-const commitSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
+export const commitSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
 
 function digest(value: string): Buffer {
   return createHash('sha256').update(value).digest()
+}
+
+export function authorizedBearer(authorization: string | undefined, token: string): boolean {
+  const bearer = /^Bearer ([^\s,]+)$/i.exec(authorization ?? '')?.[1]
+  return Boolean(bearer && timingSafeEqual(digest(bearer), digest(token)))
 }
 
 function matchesVersion(pull: PullDetail | undefined, pr: number, base: string, head: string): pull is PullDetail {
@@ -30,8 +35,7 @@ export async function readGate(deps: GateDeps, authorization: string | undefined
   const { gate, forge, scheduler } = deps
   const denied = (status: number, error: string) => ({ status, body: { allowed: false, error } })
   if (!gate?.token) return denied(404, 'gate_disabled')
-  const bearer = /^Bearer ([^\s,]+)$/i.exec(authorization ?? '')?.[1]
-  if (!bearer || !timingSafeEqual(digest(bearer), digest(gate.token))) return denied(401, 'unauthorized')
+  if (!authorizedBearer(authorization, gate.token)) return denied(401, 'unauthorized')
 
   const repo = query.get('repo') ?? ''
   const prText = query.get('pr') ?? ''

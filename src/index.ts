@@ -31,6 +31,8 @@ export interface ReviewConfig {
   commentRepos?: string[]
   /** 允许流水线读取结论的仓库。凭据从 DSH_REVIEW_GATE_TOKEN 读取。 */
   gateRepos?: string[]
+  /** 允许 Worker 读取结构化发现的仓库。 */
+  findingsRepos?: string[]
   /** 独立的开发机器人账号，用于 GitCode 推送事件的修复轮次归因。 */
   developmentBotLogins?: string[]
   /** 只监听这些仓库；缺省为 repos 的全部键。 */
@@ -71,13 +73,18 @@ export async function apply(ctx: {
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as ReviewConfig
   if (!config.stateDir) throw new Error('dsh-review 配置缺少 stateDir')
   const gateToken = process.env.DSH_REVIEW_GATE_TOKEN
-  if (config.gateRepos !== undefined &&
-      (!Array.isArray(config.gateRepos) ||
-        config.gateRepos.some(repo => typeof repo !== 'string' || !Object.hasOwn(config.repos, repo)) ||
-        (config.gateRepos.length > 0 && (!gateToken || /[\s,]/.test(gateToken))))) {
-    throw new Error('dsh-review 门禁查询需要已配置的 gateRepos 和 DSH_REVIEW_GATE_TOKEN')
+  const findingsToken = process.env.DSH_REVIEW_FINDINGS_TOKEN
+  const scopedAccess = (repos: string[] | undefined, token: string | undefined, field: string) => {
+    if (repos === undefined) return undefined
+    if (!Array.isArray(repos) || repos.some(repo => typeof repo !== 'string' || !Object.hasOwn(config.repos, repo))) {
+      throw new Error(field + ' 必须位于已配置的仓库内')
+    }
+    if (!repos.length) return undefined
+    if (!token || /[\s,]/.test(token)) throw new Error(field + ' 需要有效的独立查询凭据')
+    return { token, repositories: new Set(repos) }
   }
-  const gate = config.gateRepos?.length && gateToken ? { token: gateToken, repositories: new Set(config.gateRepos) } : undefined
+  const gate = scopedAccess(config.gateRepos, gateToken, 'gateRepos')
+  const findingsAccess = scopedAccess(config.findingsRepos, findingsToken, 'findingsRepos')
   probe('config loaded: ' + Object.keys(config).join(','))
 
   if (config.platform !== undefined && config.platform !== 'gitcode' && config.platform !== 'github') {
@@ -94,10 +101,13 @@ export async function apply(ctx: {
   }
   const commented = new Set(config.commentRepos ?? [])
   const operatorToken = process.env.DSH_REVIEW_OPERATOR_TOKEN
-  if ((gate || commented.size > 0) && !operatorToken) {
-    throw new Error('启用门禁或评论发布时需要 DSH_REVIEW_OPERATOR_TOKEN')
+  if ((gate || findingsAccess || commented.size > 0) && !operatorToken) {
+    throw new Error('启用服务查询或评论发布时需要 DSH_REVIEW_OPERATOR_TOKEN')
   }
   if (operatorToken && operatorToken === gateToken) throw new Error('面板与门禁需使用不同的凭据')
+  if (findingsAccess && (findingsToken === operatorToken || findingsToken === gateToken)) {
+    throw new Error('Worker、门禁与面板需使用不同的凭据')
+  }
   const modeForRepo = (repo: string): PublishMode => commented.has(repo) ? 'comment' : 'record'
   if (config.developmentBotLogins !== undefined && (!Array.isArray(config.developmentBotLogins) ||
       config.developmentBotLogins.some(login => typeof login !== 'string' || !/^[\w.-]+$/.test(login)))) {
@@ -124,6 +134,7 @@ export async function apply(ctx: {
     scheduler: deps.scheduler,
     forge: deps.forge,
     gate,
+    findingsAccess,
     operatorToken,
     modeForRepo,
     repoPathFor: repo => config.repos[repo] ?? '',

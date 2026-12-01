@@ -19,11 +19,13 @@ import { ReviewStateError, type Scheduler } from './scheduler.ts'
 import { reviewConclusion } from '../core/review-state.ts'
 import { readGate, type GateAccess } from './gate.ts'
 
-const panelActor = { type: 'human', name: 'panel-user' } as const
+import { readFindings } from './findings.ts'
 import {
   renderMessage, renderRunDetail, renderRunsPage,
   type RunDetailData, type RunRow, type StageRow,
 } from './views.ts'
+
+const panelActor = { type: 'human', name: 'panel-user' } as const
 
 export interface HttpDeps {
   store: StorePort
@@ -32,6 +34,8 @@ export interface HttpDeps {
   forge: ForgePort
   /** 凭当前版本查询结论的服务身份及仓库授权。 */
   gate?: GateAccess
+  /** Worker 只读身份及其获授权的仓库。 */
+  findingsAccess?: GateAccess
   /** 操作面板的独立凭据。启用发布或门禁时，插件配置要求提供。 */
   operatorToken?: string
   modeForRepo?: (repo: string) => PublishMode
@@ -111,9 +115,10 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
     }
 
     try {
-      if (method === 'GET' && path === '/review/api/gate') {
+      if (method === 'GET' && (path === '/review/api/gate' || path === '/review/api/findings')) {
         response.setHeader('Cache-Control', 'no-store')
-        const result = await readGate(deps, request.headers.authorization, url.searchParams)
+        const read = path === '/review/api/gate' ? readGate : readFindings
+        const result = await read(deps, request.headers.authorization, url.searchParams)
         if (result.status === 401) response.setHeader('WWW-Authenticate', 'Bearer')
         respondJson(response, result.status, result.body)
         return

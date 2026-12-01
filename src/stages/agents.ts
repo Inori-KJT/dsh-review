@@ -26,6 +26,15 @@ const FINDER_SUBMIT_SCHEMA = {
     outcome: { type: 'string' },
     introducedByChange: { type: 'string', enum: ['yes', 'no', 'unknown'] },
     confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
+    evidence: {
+      type: 'array', description: '支持该发现的代码位置，仅提交相对路径与行号。',
+      items: {
+        type: 'object', additionalProperties: false, required: ['path', 'startLine', 'endLine'],
+        properties: {
+          path: { type: 'string' }, startLine: { type: 'integer', minimum: 1 }, endLine: { type: 'integer', minimum: 1 },
+        },
+      },
+    },
   },
 }
 

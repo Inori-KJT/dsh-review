@@ -26,7 +26,7 @@ const authorization = `Bearer ${token}`
 
 function version(baseSha = base, headSha = head): PullDetail {
   return {
-    number: 1, author: 'fixture', baseSha, headSha, updatedAt: '', title: 'Review eligibility',
+    number: 1, author: 'fixture', isOpen: true, baseSha, headSha, updatedAt: '', title: 'Review eligibility',
     description: '## 验收条件\n- 恰好达到门槛时通过。',
   }
 }
@@ -114,12 +114,21 @@ test('通过真实 HTTP 和 Git 回放验证新提交不会借用旧绿灯', asy
     forge.readMergeable = async () => assert.fail('gate read a platform merge check')
     const clean = new FakeAgentRunner()
     const faulty = new FakeAgentRunner({ finders: { correctness: [
-      sampleFinding({ path: 'threshold.js', line: 2, title: 'Exact minimum is rejected' }),
+      sampleFinding({ path: 'threshold.js', line: 2, title: 'Exact minimum is rejected',
+        trigger: '输入恰好等于门槛', outcome: '函数错误地返回 false',
+        evidence: [{ path: 'threshold.js', startLine: 2, endLine: 2 }] }),
     ] } })
     const scheduler = new Scheduler({ store, table: stageTable, deps: {
-      forge, vcs: new GitCli(), agents: { run: request => (details[1].headSha === badSha ? faulty : clean).run(request) },
+      forge, vcs: new GitCli(), agents: { run: request => {
+        if (request.role === 'finder') {
+          const schema = request.submit.schema as { properties: Record<string, unknown> }
+          assert.ok(schema.properties.evidence, 'S7-W2 finder 工具必须能提交结构化证据')
+        }
+        return (details[1].headSha === badSha ? faulty : clean).run(request)
+      } },
     } })
-    const server = await startServer({ store, scheduler, forge, gate, repoPathFor: () => repoPath, port: 0 })
+    const server = await startServer({ store, scheduler, forge, gate, operatorToken: 'fixture-operator',
+      findingsAccess: { token: 'fixture-worker', repositories: new Set([repo]) }, repoPathFor: () => repoPath, port: 0 })
     try {
       const endpoint = new URL('/review/api/gate', server.url)
       const client = fileURLToPath(new URL('../scripts/check-review-gate.mjs', import.meta.url))
@@ -172,6 +181,17 @@ test('通过真实 HTTP 和 Git 回放验证新提交不会借用旧绿灯', asy
       assert.equal((await store.getRun(newer.runId))?.since, undefined, '验收条件变化时必须重新审完整改动')
       const blocked = await check(badSha)
       assert.deepEqual(blocked, { http: 200, body: { repo, pr: 1, base: baseSha, head: badSha, conclusion: 'needs_fix', allowed: false } })
+      const readWorker = (sha: string) => fetch(new URL('/review/api/findings?' +
+        new URLSearchParams({ repo, pr: '1', head: sha }), server.url), { headers: { authorization: 'Bearer fixture-worker' } })
+      const old = await readWorker(goodSha)
+      assert.equal(old.status, 409)
+      const current = await readWorker(badSha)
+      assert.equal(current.status, 200)
+      const { findings } = await current.json() as { findings: { status: string; evidence: unknown[] }[] }
+      assert.equal(findings.length, 1)
+      assert.equal(findings[0].status, 'blocking')
+      assert.deepEqual(findings[0].evidence, [{ path: 'threshold.js', startLine: 2, endLine: 2 }])
+      console.log(JSON.stringify({ case: 'S7-W2', old: old.status, current: current.status, findings }))
       assert.deepEqual(forge.writes, [])
       console.log(JSON.stringify({ noCriteria, changedCriteria, passed, stale, blocked, platformWrites: forge.writes.length }))
     } finally {
