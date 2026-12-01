@@ -1,6 +1,6 @@
 # S5 平台适配与门禁阶段报告
 
-**进度。** 本地已实现 GitCode 与 GitHub 的平台适配、受控评论发布，以及按代码和验收依据查询结论。真实 GitCode 已验证发布、查询及平台如何处理同一提交的旧状态。通用流水线门禁接受了旧状态，正式阻断待验收。S3 的团队模型基线与上线底线仍待确认。
+**进度。** 本地已实现 GitCode 与 GitHub 的平台适配、受控评论发布，以及按代码和验收依据查询结论。真实 GitCode 已验证发布、查询及平台如何处理同一提交的旧状态。GitCode 通用流水线配置在 DR 停机和仅无关检查成功两种情况下都接受了普通合并，自动强制阻断验收未通过。五组实测见文末。S3 的团队模型基线与上线底线仍待确认。
 
 ## 做了什么
 
@@ -158,3 +158,36 @@ git log -1 --oneline --grep='S5:'
 ```
 
 **约束与下一步。** 本轮公开读取 GitCode 保护列表和 PR 项目设置均收到 401。两个指定身份的容器凭据缓存均为空。GitHub CLI 与 Git 凭据助手也未提供登录。本轮在两个平台的远端写入次数均为零。下一项是恢复 GitCode 测试身份后在新隔离分支执行缺少的普通合并请求，并核对配置回滚。S11 的独立成员安装、升级、回滚和逐档试运行仍待验收。
+
+## GitCode 普通合并的五组对照
+
+2026-12-01 UTC，恢复测试仓两份凭据后，使用已安装的 `0.1.0-s10.1` 完成 S5 的 GitCode 实验。**该仓目前的通用流水线配置未通过自动强制阻断验收。** 它会拒绝没有成功检查的新提交，也会拒绝已知失败的提交。它同时接受了停机前留下的绿灯和与 DR 无关的单元测试成功状态。S10 已验证的自审功能可以继续使用。
+
+**实验条件。** 代码平台为真实 GitCode，作者为 `tokenstest-bot`，合并请求由仓主 `Inori-KJT` 发出。五个 PR 各有自己的临时目标分支，基线均为 `05139a58f6d44d354e6f22af1398c78b4bacbd8e`。仓库开启通用流水线开关，目标分支临时限制为仓主可合并。每个 PR 的验收条件要求在测试文件写入用例名称。插件运行真实调度器、Git、SQLite 和 HTTP，审查执行器用固定输出或注入失败。实验驱动按用例发布平台状态。每次普通合并都显式使用 `force_merge=false`，随后读回 PR 状态和远端目标分支。[GitCode PR 设置](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-pull-request-settings/) · [普通合并 API](https://docs.gitcode.com/docs/apis/put-api-v-5-repos-owner-repo-pulls-number-merge/)
+
+| 场景 | 合并前的实测 | 仓主普通合并结果 |
+|---|---|---|
+| [#13 审查服务失联](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/13) | 当前评审先通过并发布绿灯。随后终止 DR 进程，安装包的实时检查脚本退出 1。 | HTTP 200，隔离目标已更新。 |
+| [#14 只有无关检查成功](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/14) | DR 查无记录，allowed=false。该提交仅发布独立单测成功状态。 | HTTP 200，隔离目标已更新。 |
+| [#15 推送新提交](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/15) | 旧提交曾获绿灯。推送新提交后，旧版本查询返回 409，新版查询为 missing，平台显示流水线未通过。 | HTTP 405，目标仍在基线，随后关闭测试 PR。 |
+| [#16 当前评审已通过](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/16) | 当前提交和验收依据在 DR 查得 pass，同一提交有 ai-review 成功状态，DR 在线。 | HTTP 200，隔离目标已更新。 |
+| [#17 评审明确失败](https://gitcode.com/Inori-KJT/Review-Test-for-Codex-on-ttdev/merge_requests/17) | 注入执行器故障，DR 得出 review_failed。当前提交的 ai-review 写为 failed。 | HTTP 405，目标仍在基线，随后关闭测试 PR。 |
+
+以下为五次合并后的记录摘录。tip 是独立读取的目标分支提交。与本轮结果合看，前轮 #5 已证实同一代码提交仅修改验收条件时也可能沿用旧状态合并。
+
+```jsonl
+{"pr":13,"case":"outage","head":"25568213fcba1bd7fc17c3fd244ad8e522f03b89","http":200,"state":"merged","tip":"95247f6b18264745aa7bad07602e08fb9d858189","forced":false}
+{"pr":14,"case":"unrelated","head":"a78f63576dd1d79ed08e983c60a4d31387f39fa3","http":200,"state":"merged","tip":"aa1298c9614f8783a291e0a54ffa24109ebfe59b","forced":false}
+{"pr":15,"case":"advanced","head":"8aedb1444e55ea4aca8cbf1c6622420a2edd24ec","http":405,"state":"open","tip":"05139a58f6d44d354e6f22af1398c78b4bacbd8e","forced":false}
+{"pr":16,"case":"positive","head":"6e7a18c07bb405d6039a3f76bc1571539ca26084","http":200,"state":"merged","tip":"2f376acfa405fe0ce9228c524455f515715e23ab","forced":false}
+{"pr":17,"case":"failed","head":"43e8b8be7fe408c8084b8b6b0fbafc5f71b50dad","http":405,"state":"open","tip":"05139a58f6d44d354e6f22af1398c78b4bacbd8e","forced":false}
+```
+
+**收尾。** 已读回两批实验后的配置。通用流水线开关恢复为 false，保护分支列表恢复为空。主分支仍在原提交。#11、#12 仍开放，源提交和基线与实验前一致。五个测试 PR 留作证据。本轮未调用付费模型，全量 235 项回归通过。Xshell 可用以下只读命令检查原始记录，其中包括回执、平台状态、当前版本与配置恢复结果。
+
+```bash
+cd /mnt/data/zhaochi/.dsh-review-s4/s5-live/round9
+cat run-kzd80jvi/results.jsonl run-n7wi2008/results.jsonl
+```
+
+**下一步。** 按 S11 先由另一名成员用候选包在一处试点仓完成只记录模式的安装与首轮评审。当前 GitCode 配置可承载记录、评论和人工核对。强制阻断保留为未通过，GitHub 的真实写回与分支保护仍待获授权的测试仓验证。S5 不打整步完成标签。
