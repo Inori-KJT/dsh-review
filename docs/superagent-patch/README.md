@@ -68,3 +68,22 @@ DR 侧把仓库加入已有的 `findingsRepos` 并配置已有的只读接口令
 ```bash
 node --experimental-transform-types scripts/s7-delivery-smoke.mjs /path/to/patched-superagent
 ```
+
+## S10 导师版 Worker 的提交前自审
+
+在前述两份 S7 补丁已应用的导师版 0.1.43 副本，从 SA 源码根目录执行以下命令，再按 SA 的部署方式构建并加载。该补丁在导师版本地快照验证。原版 SA 可从命名分支使用 CLI，原版 Worker 工具自动调用本补丁的兼容性未验证。
+
+```bash
+git apply --check /mnt/data/zhaochi/dsh-review/docs/superagent-patch/s10-worker-preflight.patch
+git apply /mnt/data/zhaochi/dsh-review/docs/superagent-patch/s10-worker-preflight.patch
+```
+
+给 SA 宿主设置 `DSH_REVIEW_PREFLIGHT_CLI` 为安装后 `bin/dsh-review.mjs` 的绝对路径，另给它 DR 的 `DSH_REVIEW_URL` 和专属于 Worker 的 `DSH_REVIEW_PREFLIGHT_TOKEN`。配置完成后重启 SA。Worker 在工单目录调用原有的 `orchestrator_pre_review` 工具。若请求来自受支持的平台链接，使用链接对应的已配置仓库。其他来源仅在部署只有一个候选仓库时自动选择，仓库歧义交回调用者处理。
+
+设置了 CLI 时由 DR 执行此次预审。失败或限次的结果交还 Worker，避免再起内置核实会话。工具返回前会检查当前代码版本。移除 CLI 变量并重启 SA 即可恢复该版本原有预审选择。该选择只作用于开 PR 前的工具。若还启用导师版发布后的内置审核，需要继续按 S7 的部署约定协调正式评审与发布方。
+
+在 DR 源码根目录运行以下命令，可用隔离的 SA 工单、真实 Git、CLI、HTTP 和 SQLite 重放工具调用。模型和平台使用替身。
+
+```bash
+node --experimental-transform-types scripts/s10-worker-smoke.mjs /path/to/patched-superagent
+```

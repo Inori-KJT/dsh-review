@@ -19,6 +19,7 @@ import { ReviewStateError, type Scheduler } from './scheduler.ts'
 import { reviewConclusion } from '../core/review-state.ts'
 import { authorizedBearer, commitSha, currentGate, readGate, type GateAccess } from './gate.ts'
 
+import { handlePreflight, type PreflightAccess } from './preflight.ts'
 import { readFindings } from './findings.ts'
 import {
   renderConfig, renderMessage, renderRunDetail, renderRunsPage,
@@ -32,6 +33,8 @@ export interface HttpDeps {
   scheduler: Scheduler
   /** 取 PR 的 base/head 用。 */
   forge: ForgePort
+  /** 私有提交前自审的调用身份和回执服务。 */
+  preflight?: PreflightAccess
   /** 凭当前版本查询结论的服务身份及仓库授权。 */
   gate?: GateAccess
   /** Worker 只读身份及其获授权的仓库。 */
@@ -119,6 +122,14 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
     }
 
     try {
+      if (path === '/review/api/preflight' || path.startsWith('/review/api/preflight/')) {
+        response.setHeader('Cache-Control', 'no-store')
+        const result = await handlePreflight(deps.preflight, request, url)
+        if ('retryAfter' in result && result.retryAfter) response.setHeader('Retry-After', result.retryAfter)
+        if (result.status === 401) response.setHeader('WWW-Authenticate', 'Bearer')
+        respondJson(response, result.status, result.body)
+        return
+      }
       if (method === 'GET' && (path === '/review/api/gate' || path === '/review/api/findings')) {
         response.setHeader('Cache-Control', 'no-store')
         const read = path === '/review/api/gate' ? readGate : readFindings

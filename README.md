@@ -4,6 +4,8 @@
 
 **当前状态：原型，可以跑通，但不能直接交给别人用。** 第 8 节列出缺什么。
 
+人和 SuperAgent Worker 可在推送前审查本地提交。操作、限次和回执说明见 [提交前自审](docs/s10-preflight.md)。
+
 人工评审工作台的 DSH 侧栏入口、Xshell 转发与逐项操作见 [人工面板指南](docs/s9-panel.md)。
 
 终端和 Codex 的安装、授权与调用方式见 [S8 通用入口](docs/s8-client.md)。源码链接到 DSH 前先运行 `npm ci`，修改源码后用 `npm run build` 更新宿主加载的 JavaScript。

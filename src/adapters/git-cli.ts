@@ -21,8 +21,16 @@ export interface GitCliOptions {
   token?: string
   /** 远端地址；令牌存在时用它拼带凭据的临时 URL。 */
   remoteUrl?: string
+  /** 本地包只读模式下，禁用远端和宿主 Git 配置。 */
+  localOnly?: boolean
+  worktreeParent?: string
   /** 单条 git 命令的超时。 */
   timeoutMs?: number
+}
+
+export function isolatedGitEnv(): NodeJS.ProcessEnv {
+  return { PATH: process.env.PATH, LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_ATTR_NOSYSTEM: '1', GIT_ALLOW_PROTOCOL: '', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' }
 }
 
 export class GitCli implements VcsPort {
@@ -35,6 +43,7 @@ export class GitCli implements VcsPort {
   private git(repoPath: string, args: string[], allowFailure = false): string {
     try {
       return execFileSync('git', ['--no-replace-objects', '-C', repoPath, ...args], {
+        env: this.options.localOnly ? isolatedGitEnv() : undefined,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
         timeout: this.options.timeoutMs ?? 120000,
@@ -53,6 +62,7 @@ export class GitCli implements VcsPort {
       this.git(repoPath, ['cat-file', '-e', `${sha}^{commit}`])
       return
     } catch {}
+    if (this.options.localOnly) throw new Error('提交不在自审包内')
     const remote = this.options.remoteUrl ?? this.git(repoPath, ['remote', 'get-url', 'origin']).trim()
     const url = this.options.token && remote.startsWith('https://')
       ? remote.replace('https://', `https://oauth2:${this.options.token}@`)
@@ -150,7 +160,7 @@ export class GitCli implements VcsPort {
 
   async withReviewTree<T>(repoPath: string, sha: string, use: (cwd: string) => Promise<T>): Promise<T> {
     await this.ensureSha(repoPath, sha)
-    const directory = mkdtempSync(join(tmpdir(), 'dsh-review-'))
+    const directory = mkdtempSync(join(this.options.worktreeParent ?? tmpdir(), 'dsh-review-'))
     const tree = join(directory, 'tree')
     let added = false
     try {

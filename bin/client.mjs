@@ -18,9 +18,10 @@ function origin() {
   return url.origin
 }
 
-async function request(path, { method = 'GET', params, credential } = {}) {
+export async function request(path, { method = 'GET', params, credential, body } = {}) {
   const url = new URL('/review/api/' + path, origin())
   const headers = { accept: 'application/json' }
+  if (body) headers['content-type'] = 'application/x-git-bundle'
   if (params) url.search = new URLSearchParams(params)
   if (credential) {
     const token = process.env[credential]
@@ -29,13 +30,18 @@ async function request(path, { method = 'GET', params, credential } = {}) {
   }
   let response
   try {
-    response = await fetch(url, { method, headers, redirect: 'error', signal: AbortSignal.timeout(30000) })
+    response = await fetch(url, { method, headers, body, redirect: 'error', signal: AbortSignal.timeout(body ? 120000 : 30000) })
   } catch { throw new Error('Review service unreachable at ' + url.origin + ' or request timed out') }
   let data
   try { data = await response.json() } catch { throw new Error('Expected dsh-review JSON at ' + url.origin) }
   if (!response.ok) {
     const reason = /^[a-z_]+$/.test(data?.error) ? data.error : 'review_request_failed'
-    throw new Error('HTTP ' + response.status + ' ' + reason + (credential ? ' (' + credential + ')' : ''))
+    const error = new Error('HTTP ' + response.status + ' ' + reason + (credential ? ' (' + credential + ')' : ''))
+    error.status = response.status
+    error.code = reason
+    const retry = response.headers.get('retry-after')
+    if (retry && /^\d+$/.test(retry)) error.retryAfter = Number(retry)
+    throw error
   }
   if (!data || typeof data !== 'object') throw new Error('Invalid review service response')
   return data

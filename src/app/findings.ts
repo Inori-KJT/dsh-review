@@ -12,7 +12,7 @@ interface FindingsDeps {
   store: Pick<StorePort, 'currentRun'>
 }
 
-function workerFinding(finding: Finding) {
+export function workerFinding(finding: Finding) {
   const reference = { id: finding.id, status: finding.status }
   if (finding.status !== 'shown' && finding.status !== 'blocking') return reference
   const { path, startLine, endLine } = finding.defectLocation

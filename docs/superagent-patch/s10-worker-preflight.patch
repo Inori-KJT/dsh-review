@@ -1,0 +1,100 @@
+diff --git a/prompts/work.md b/prompts/work.md
+index 0416f5a..b030b0e 100644
+--- a/prompts/work.md
++++ b/prompts/work.md
+@@ -58,3 +58,5 @@ ready 指已评审的实现且相关检查通过，包括「流水线验证」
+ 镜像推送：用户授权后用 images_push，把 Superagent 主机 Docker 已有的 source 推到镜像页配置的 repository:tag；pull=true 先拉源镜像。会覆盖同名标签，需明确目标；工具等待推送完成，失败不可当成功，不回传密码。
+
+ 启用独立评审时，开 PR 前先测试已提交的改动并调用预审工具。PR 写明测试的 SHA、命令、结果和回滚办法。报告 ready 时附 PR 号；收到评审意见后在本分支修复同类问题，提交新版本复审。由指定人员签署与合并。
++
++预审结果含 advisory 时，核对 base、head 和证据，处理重要发现或在工单写明取舍。partial、失败、限次或版本过期须如实记录。按既有授权继续，勿重复调用另一套预审，也勿将自审当作 PR 审批。
+diff --git a/src/app/pr-workflow.ts b/src/app/pr-workflow.ts
+index 09231d8..960e71d 100644
+--- a/src/app/pr-workflow.ts
++++ b/src/app/pr-workflow.ts
+@@ -1,4 +1,7 @@
+-import { verificationAllowed } from '../verification-repositories.ts'
++import { execFile } from 'node:child_process'
++import { isAbsolute } from 'node:path'
++import { promisify } from 'node:util'
++import { verificationAllowed, sourceRepositories } from '../verification-repositories.ts'
+ import { randomUUID } from 'node:crypto'
+ import { z } from 'zod'
+ import type { Engine, Ticket } from '../core/index.ts'
+@@ -66,6 +69,37 @@ export class PrWorkflow {
+   async preflight(ticket: Ticket, base: string, evidence: string, signal: AbortSignal) {
+     const source = this.host.source(),
+       config = this.host.store.settings().executor
++    const cli = process.env.DSH_REVIEW_PREFLIGHT_CLI
++    if (cli) {
++      if (!ticket.execution || !isAbsolute(cli) || !objectId.test(base)) throw Error('Invalid preflight configuration or base.')
++      const trigger = source.triggers.get(ticket.origin.triggerId)
++      const available = sourceRepositories(source.config('github'))
++      const originRepo = githubRepository(trigger?.channel?.address.url || trigger?.url || '')
++      const repo = originRepo ? available.find(name => name.toLowerCase() === originRepo.toLowerCase())
++        : trigger?.source !== 'github' && available.length === 1 ? available[0] : undefined
++      if (!repo) throw Error('Cannot identify one configured repository for preflight.')
++      const stop = AbortSignal.any([signal, this.host.signal])
++      let output: string
++      try {
++        const child = await promisify(execFile)(process.execPath, [cli, 'preflight', '--repo', repo, '--base', base, '--json'], {
++          cwd: ticket.execution.directory, signal: stop, timeout: 15 * 60_000, maxBuffer: 1024 * 1024,
++          env: { PATH: process.env.PATH, DSH_REVIEW_URL: process.env.DSH_REVIEW_URL,
++            DSH_REVIEW_PREFLIGHT_TOKEN: process.env.DSH_REVIEW_PREFLIGHT_TOKEN },
++        })
++        output = child.stdout
++      } catch (error) {
++        stop.throwIfAborted()
++        // The CLI exposes only its structured result. Never relay process errors, arguments or stderr.
++        output = String((error as { stdout?: string }).stdout ?? '')
++      }
++      let result
++      try { result = JSON.parse(output) } catch { return { advisory: true, state: 'unavailable' } }
++      if (result?.advisory !== true) return { advisory: true, state: 'unavailable' }
++      if (result.state === 'unavailable') return { advisory: true, state: 'unavailable', error: result.error, retryAfter: result.retryAfter }
++      const head = (await source.commands.withSignal(stop).run('git', ['rev-parse', '--verify', 'HEAD^{commit}'], ticket.execution.directory)).trim()
++      if (result.repo !== repo || result.base !== base.toLowerCase() || result.head !== head) return { advisory: true, state: 'stale' }
++      return result
++    }
+     const author = this.host.authorModel?.(ticket)
+     const model = selectReviewer(author, config.reviewer, config.alternateReviewer)
+     if (!ticket.execution || !objectId.test(base)) throw new Error('Select a reviewer and provide the base commit SHA.')
+diff --git a/src/app/tools/executor.ts b/src/app/tools/executor.ts
+index 4ba1b06..f7f1294 100644
+--- a/src/app/tools/executor.ts
++++ b/src/app/tools/executor.ts
+@@ -59,7 +59,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+       && verificationAllowed(available, repository) }
+   }
+   return [
+-    ...(host.review?.enabled(ticket) ? [tool({
++    ...(host.review && (process.env.DSH_REVIEW_PREFLIGHT_CLI || host.review.enabled(ticket)) ? [tool({
+       name:'orchestrator_pre_review',description:'Run independent read-only pre-PR review on the committed ticket checkout before opening a PR. Provide the target base SHA and test evidence.',
+       schema:z.object({base_sha:z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),test_evidence:z.string().trim().min(1).max(10000)}).strict(),
+       execute:(args,signal)=>host.review!.preflight(ticket,args.base_sha,args.test_evidence,signal),
+diff --git a/tests/pr-workflow.spec.ts b/tests/pr-workflow.spec.ts
+index 44144e8..2c4f558 100644
+--- a/tests/pr-workflow.spec.ts
++++ b/tests/pr-workflow.spec.ts
+@@ -271,3 +271,21 @@ it('checks GitCode PR conversation evidence and requires a fresh sign-off after
+   await expect(s.deliver()).rejects.toThrow(/changed/)
+   expect(await s.step()).toMatchObject({ phase: 'queued', approvals: [], base: s.pr.base.sha })
+ })
++
++it.runIf(process.env.S10_TEST_PREFLIGHT_CLI)('routes Worker preflight through the independent plugin and reuses its receipt', async () => {
++  const s = await scenario()
++  const settings = h.runtime.store.settings()
++  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, reviewer: undefined } })
++  vi.stubEnv('DSH_REVIEW_PREFLIGHT_CLI', process.env.S10_TEST_PREFLIGHT_CLI)
++  try {
++    const preview = () => h.runTool(s.sessionId, 'orchestrator_pre_review', { base_sha: s.base, test_evidence: 'local tests passed' })
++    const first = await preview()
++    expect(first).toMatchObject({ advisory: true, state: 'completed', repo: 'acme/widgets', base: s.base, head: s.pr.head.sha, reused: false })
++    expect(await preview()).toMatchObject({ id: (first as { id: string }).id, reused: true })
++    s.fix('export const accept = null')
++    expect(await preview()).toMatchObject({ state: 'completed' })
++    s.fix('export const accept = 0')
++    expect(await preview()).toMatchObject({ advisory: true, state: 'unavailable', error: 'rate_limited' })
++    expect(s.calls).toEqual([])
++  } finally { vi.unstubAllEnvs() }
++}, 30000)

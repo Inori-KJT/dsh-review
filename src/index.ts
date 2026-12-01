@@ -12,6 +12,7 @@ import { appendFileSync, readFileSync } from 'node:fs'
 
 import { buildDeps, type CliDeps } from './app/cli.ts'
 import { startServer, type StartedServer } from './app/http.ts'
+import { PreflightService } from './app/preflight.ts'
 import { PollingTrigger } from './app/trigger.ts'
 import type { Depth, PublishMode } from './core/model.ts'
 import type { SessionHost } from './adapters/dsh-agent-runner.ts'
@@ -33,7 +34,8 @@ export interface ReviewConfig {
   commentRepos?: string[]
   /** 允许流水线读取结论的仓库。凭据从 DSH_REVIEW_GATE_TOKEN 读取。 */
   gateRepos?: string[]
-  /** 允许 Worker 读取结构化发现的仓库。 */
+  /** 每个提交前自审调用方有独立的身份、凭据和仓库名单。 */
+  preflightClients?: Record<string, { tokenEnv: string; repos: string[] }>
   startRepos?: string[]
   findingsRepos?: string[]
   taskIntentSources?: Record<string, string>
@@ -124,6 +126,18 @@ export async function apply(ctx: {
   if (startAccess && [operatorToken, findingsToken, gateToken].includes(startToken)) {
     throw new Error('startRepos 需要独立于面板、发现和门禁的凭据')
   }
+  const reserved = new Set([operatorToken, gateToken, findingsToken, startToken].filter(Boolean))
+  if (config.preflightClients !== undefined && (!config.preflightClients || typeof config.preflightClients !== 'object' ||
+      Array.isArray(config.preflightClients))) throw new Error('preflightClients 必须按调用方名称配置')
+  const clients = Object.entries(config.preflightClients ?? {}).map(([name, client]) => {
+    if (!/^[a-zA-Z0-9_-]+$/.test(name) || !/^DSH_REVIEW_PREFLIGHT_[A-Z0-9_]+$/.test(client?.tokenEnv)) {
+      throw new Error('preflightClients 需要独立身份与专用令牌环境变量名')
+    }
+    const access = scopedAccess(client.repos, process.env[client.tokenEnv], 'preflightClients')
+    if (!access || reserved.has(access.token)) throw new Error('preflightClients 需要非空仓库名单和各自独立的凭据')
+    reserved.add(access.token)
+    return { name, ...access }
+  })
   const modeForRepo = (repo: string): PublishMode => commented.has(repo) ? 'comment' : 'record'
   if (config.developmentBotLogins !== undefined && (!Array.isArray(config.developmentBotLogins) ||
       config.developmentBotLogins.some(login => typeof login !== 'string' || !/^[\w.-]+$/.test(login)))) {
@@ -156,7 +170,9 @@ export async function apply(ctx: {
   probe('deps built')
 
   probe('starting panel')
+  const preflight = clients.length ? { clients, service:new PreflightService(config.stateDir, deps.runner) } : undefined
   const server: StartedServer = await startServer({
+    preflight,
     store: deps.store,
     scheduler: deps.scheduler,
     forge: deps.forge,
@@ -204,8 +220,7 @@ export async function apply(ctx: {
   // 随后每个轮询都报 database is not open。
   ctx.effect?.(() => () => {
     stop()
-    void server.close()
-    void deps.close()
+    void server.close().finally(async () => { await preflight?.service.close(); await deps.close() })
   })
 
   probe('started: ' + targets.length + ' targets')
