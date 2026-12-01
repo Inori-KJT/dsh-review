@@ -2,7 +2,7 @@
 
 一个跑在 DeepSeek Harness（DSH）里的代码评审引擎。它读一个合并请求的差异，起若干只读的 agent 会话去找问题，核实这些发现，最后把结果放进一个本机面板里让人逐条处置。
 
-**当前状态：原型，可以跑通，但不能直接交给别人用。** 第 8 节列出缺什么。
+**当前试用版本为 `rework` 分支的 `0.1.0-s10.1`。** 已验证安装包、终端命令和人工面板，可在 GitCode 试点仓只记录或按仓发布评论。目标分支仍由授权人员把关，GitCode 通用流水线的自动强制阻断验收未通过。第 8 节列出了各项功能的交付范围。
 
 人和 SuperAgent Worker 可在推送前审查本地提交。操作、限次和回执说明见 [提交前自审](docs/s10-preflight.md)。
 
@@ -16,7 +16,7 @@
 
 **做。** 拿到一个 GitCode 合并请求，比较它的 base 与 head 两个提交，把差异与相关文件交给两个只读的审查会话（一个看正确性，一个看安全），收上来一批结构化发现，再交给独立的核实会话逐条验真，最后按严重度、既有问题、脱敏规则筛一遍，放进面板等处置。
 
-**不做。** 它不发评论、不写 commit status、不合并代码。当前只实现了"记录"模式，也就是发现只落库、只显示在面板上。向平台写内容的那部分代码写了签名，但调用时直接抛 `NotEnabled`。这是有意的，理由见第 8 节。
+默认只记录。管理员同时配置 `writableRepos` 和 `commentRepos` 后，白名单仓库可收到行内评论和摘要。DR 提供当前 PR 的实时放行结论。平台执行最终合并，已测的 GitCode 通用流水线仍可能接受过期或无关的绿灯。[S5 合并实验](docs/reports/S5-report.md#gitcode-普通合并的五组对照)
 
 ---
 
@@ -30,7 +30,7 @@
 | GitCode 访问令牌 | 能读目标仓库的 PR 与评论 | 面板发起评审时要从平台取 PR 的 base/head |
 | 目标仓库的本地克隆 | 一个 git clone | 引擎在克隆里建工作树，不在克隆里改代码 |
 
-令牌放在一个只读自己可读的文件里，不要在命令行或环境变量里传。格式：
+GitCode 令牌可放在仅服务账号可读的文件中，也可由宿主通过 `GITCODE_TOKEN` 注入。文件格式如下。
 
 ```json
 { "token": "你的令牌", "login": "你的账号" }
@@ -52,11 +52,12 @@ chmod 600 ~/.config/gitcode/credentials.json
 
 ```bash
 cd /opt/dsh-review
-pnpm install            # 只装 typescript 与 @types/node 两个开发依赖
-node --test tests/*.test.ts    # 应当 156 条全过
+npm ci
+npm test
+npm run build
 ```
 
-测试全过再往下。不过就说明环境或代码有问题，不要继续。
+这些命令检查源码，并生成 DSH 加载的 JavaScript。
 
 **第二步，建一个独立 profile。**
 
@@ -109,7 +110,9 @@ dsh plugin --profile review add "link:/opt/dsh-review"
 "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "dsh-review"]
 ```
 
-**第五步，写插件自己的配置。**
+**第五步，建立状态目录并写插件配置。**
+
+先用运行 DR 的账号创建可写的状态目录，例如 `mkdir -p /opt/dsh-review-state`。
 
 存成 `/opt/dsh-review-config.json`：
 
@@ -130,13 +133,13 @@ dsh plugin --profile review add "link:/opt/dsh-review"
 
 | 字段 | 必填 | 含义 |
 |---|---|---|
-| `stateDir` | 是 | 数据库与运行期文件放这里。目录不存在会自己建 |
+| `stateDir` | 是 | 数据库与运行期文件的可写目录 |
 | `port` | 否 | 面板端口，默认 3087。**不能与 `webserver.port` 相同**，那是 DSH 自己的面板 |
 | `repos` | 是 | 仓库名到本地克隆路径的映射 |
 | `platform` | 否 | 每个实例选 `gitcode` 或 `github`，默认 `gitcode`。GitHub 从 `GITHUB_TOKEN` 读取 API 凭据，私有仓库的 Git fetch 使用本地克隆的凭据配置 |
 | `targets` | 否 | 只监听这些仓库；不写就是 `repos` 的全部键 |
 | `pollSeconds` | 否 | 多久查一次有没有新提交，默认 60 |
-| `depth` | 否 | 评审深度，`quick`（1 个审查会话）或 `standard`（2 个） |
+| `depth` | 否 | 初始默认评审档位，可选 `quick`、`standard`、`deep`。之后在面板批准的档位用于新运行 |
 | `tokenConfigPath` | 否 | 不写就要在环境变量里给 `GITCODE_TOKEN` |
 | `writableRepos` | 否 | 允许插件发布的仓库，默认为空 |
 | `commentRepos` | 否 | 在可写名单内明确开启行内评论和摘要的仓库，默认只记录 |
@@ -181,7 +184,6 @@ dsh review --host 127.0.0.1 --port 3085 --no-open
 ```
 apply entered
 config loaded: stateDir,port,repos,...
-session/event listener attached
 building deps
 deps built
 starting panel
@@ -232,11 +234,11 @@ for row in con.execute('select pr, status, round from runs'): print(row)
 
 **自动。** 插件每 `pollSeconds` 秒查一遍 `targets` 里所有开放中的合并请求。哪个请求的 head 提交是新的，就自动评审一次。你不用做任何事。
 
-**手动。** 面板首页底部有"手动发起评审"表单，填仓库与 PR 号即可。
+**手动。** 配置操作员凭据后，在工作台的“手动发起评审”表单填入仓库和 PR 号。
 
 **看结果。** 首页三栏：等你处理、进行中、已完成。点任一条进详情页，能看到九个阶段各自的状态与耗时、每条发现的票数与位置。
 
-**处置。** 每条发现后面有四个按钮：成立、误报、有意为之、不重要。点一下就把判断记进库，并改该条发现的状态——判"成立"保持已核实，其余三个把发现关掉。被判误报的问题，后续轮次不再报。
+**处置。** 在发现旁选择处置、填写理由并保存。面板记录操作与理由，也支持人工重审和核对平台审批。[面板操作指南](docs/s9-panel.md)
 
 **出报告。** 观察期结束后生成决策包：
 
@@ -248,15 +250,19 @@ node scripts/decision.mjs --db /opt/dsh-review-state/dsh-review.sqlite --days 6
 
 ---
 
-## 6. 三种运行方式
+## 6. 终端与工具入口
 
-| 方式 | 命令 | 用途 |
-|---|---|---|
-| 常驻插件 | 见第 3 节第六步 | 正常使用；自动轮询 |
-| 一次性评审 | `node spike/t8/index.js`（需 DSH 宿主，或改用 `src/app/cli.ts` 的 `runOnce`） | 评测某个用例 |
-| 只读面板 | `node spike/t7/serve.mjs` | 不起 DSH，只把已有数据库显示出来 |
+安装包会把 `bin/dsh-review.mjs` 注册为命令 `dsh-review`。安装方法和各项凭据见 [终端与 MCP 指南](docs/s8-client.md)。
 
-命令行入口在 `src/app/cli.ts`，导出 `runOnce` 与 `runTrigger`。目前没有做成可直接执行的 `bin`，这是缺项之一。
+| 入口 | 用途 |
+|---|---|
+| `dsh-review --version` | 查看本地安装的客户端版本。 |
+| `dsh-review doctor` | 连接运行中的 DR，检查服务和宿主信息。 |
+| `dsh-review review --once --repo OWNER/REPO --pr 12` | 发起或复用一次正式 PR 评审。 |
+| `dsh-review findings --repo OWNER/REPO --pr 12 --head "$HEAD_SHA" --json` | 读取对应提交的评审发现。 |
+| `dsh-review preflight --repo OWNER/REPO --base "$BASE_SHA" --json` | 自审本地分支已提交、尚未推送的改动。 |
+| `dsh-review mcp` | 启动供工具客户端调用的 MCP 入口。 |
+
 
 ---
 
@@ -278,25 +284,18 @@ node scripts/decision.mjs --db /opt/dsh-review-state/dsh-review.sqlite --days 6
 
 ---
 
-## 8. 现在的边界，别当成成熟产品
+## 8. 已交付的功能与待验收项
 
-**已经验证过的：**
+| 功能 | 当前可以做什么 | 边界 |
+|---|---|---|
+| 可执行命令 | 安装后运行 `dsh-review`，命令入口见第 6 节。 | 自审、正式评审和发现查询分别按用途授权。 |
+| 配置校验与诊断 | 插件启动时检查状态目录配置、仓库映射、平台值、档位、授权仓库及凭据组合。服务启动后可用 `doctor` 诊断连接，指定仓库和 PR 还可检查该目标的访问。 | 目前尚无独立的离线配置校验命令。部署前单独检查一份 JSON 与诊断运行中的服务是两个不同的操作。 |
+| 面板配置历史 | 在“配置与历史”中批准新的默认评审档位、比较两个版本或恢复历史档位；运行详情显示实际使用的档位和配置版本。 | 版本历史覆盖默认档位。预算上限随预设档位定义，面板可查看。 |
+| 提示词版本管理 | 审查与核实提示词随代码版本维护。 | 面板尚不支持编辑、比较、发布或回滚提示词。恢复历史档位只影响默认档位。 |
+| 平台发布与合并 | GitCode 已实测行内评论、摘要和实时门禁查询。 | 自动强制阻断验收未通过；GitHub 真实 PR 写回与保护行为仍待验收。 |
 
-- 156 个自动化测试通过；`src/core` 与 `src/stages` 在完全不给 Node 类型的情况下也能通过类型检查（这证明领域逻辑不依赖任何运行时）
-- 在真实仓库 `TokensService/tokens-worktable` 的两个开放合并请求上跑完整条流水线，结果落库
-- 面板显示真实数据，健康检查、同源检查、四个处置按钮都有测试
-- 插件常驻运行、自动轮询、崩溃后从断点恢复
+真实 DSH 和 DeepSeek Flash 在合成代码中检出了注入的边界缺陷，并完成 Worker 修复和复审。团队真实项目的检出率、误报率、平均成本与人工用时仍需试运行样本。本轮回归基线与真实合并结果见 [S5 报告](docs/reports/S5-report.md)，模型用量样例见 [S10 报告](docs/reports/S10-report.md)。
 
-**没有验证过的，用之前必须知道：**
-
-1. **它没有在真实代码里找到过真实缺陷。** 真实两个请求都是 0 条发现。找到过的是我注入进去的缺陷（两次运行，命中 2/2 与 1/2）。
-2. **准确率未知。** 同一批用例连跑两次命中率 100% 与 50%，说明结果本身不稳定。任何"可用性"判断都需要多次运行的均值。
-3. **误报率未知。** 干净用例上 0 条，但样本只有 1 个。
-4. **token 成本未知。** 宿主取不到单会话 token 数。会话数与耗时是准的：quick 档 15 到 39 秒、1 到 2 个会话；standard 档在真实请求上 376 秒。
-5. **发评论的能力没开。** `publish.mode` 只实现 `record`。
-6. **没有面板配置页。** 阶段配置、提示词版本、预算都得改文件。
-
-**缺的工程件：** 一个可执行的 `bin/dsh-review`、一个配置校验器、提示词的版本管理界面。
 
 ---
 
@@ -306,6 +305,8 @@ node scripts/decision.mjs --db /opt/dsh-review-state/dsh-review.sqlite --days 6
 dsh-review/
   index.mjs              插件入口的薄包装（.mjs，不能有 TS 语法）
   cordis.patch.yml       两个只读 agent 预设：无 shell、无网络、不能写文件
+  bin/dsh-review.mjs     安装后暴露为 dsh-review 命令
+  client/                DSH 侧栏入口
   src/
     index.ts             插件装配：读配置、起面板、起轮询、崩溃恢复
     core/                领域逻辑，零外部依赖，全部可单测
@@ -324,9 +325,9 @@ dsh-review/
       publish.ts         gate、publish
     adapters/            外部世界，允许用 node:*
       dsh-agent-runner.ts  把一次评审请求变成一次真实会话
-      gitcode-forge.ts     平台只读客户端
+      gitcode-forge.ts     GitCode 查询与受控写回
       git-cli.ts           按提交建工作树、读文件、解析差异
-      sqlite-store.ts      七张表
+      sqlite-store.ts      SQLite 持久化
       fakes.ts             假件，测试用
     app/
       scheduler.ts       运行状态的唯一写入者
@@ -336,15 +337,9 @@ dsh-review/
       eval.ts            评测集与指标
       decision.ts        决策包
       cli.ts             组合根
-  tests/                 156 条
+  tests/                 自动化回归与隔离样例
   prompts/               三份判据
-  scripts/               挖掘与决策包两个脚本
+  scripts/               评测、联调及实时门禁查询脚本
   spike/                 五个阶段的验证装置，不进主流程
-  docs/                  九个 T 的验证报告
+  docs/                  设计、使用说明和分阶段验证报告
 ```
-
----
-
-## 10. 一句话
-
-它能跑、能看、能处置，但**还没被证明能在真实代码上找出真实缺陷**。在跑满一段观察期、拿到真实处置数据之前，它只是一个装置，不是一个可以依赖的评审员。
