@@ -14,10 +14,10 @@ import { createHash, timingSafeEqual } from 'node:crypto'
 
 import type { Depth, PublishMode, Run, Verdict } from '../core/model.ts'
 import { reviewDisposition } from '../core/review-disposition.ts'
-import type { ForgePort, StorePort } from '../core/ports.ts'
+import type { ForgePort, PullDetail, StorePort } from '../core/ports.ts'
 import { ReviewStateError, type Scheduler } from './scheduler.ts'
 import { reviewConclusion } from '../core/review-state.ts'
-import { readGate, type GateAccess } from './gate.ts'
+import { authorizedBearer, commitSha, readGate, type GateAccess } from './gate.ts'
 
 import { readFindings } from './findings.ts'
 import {
@@ -35,9 +35,12 @@ export interface HttpDeps {
   /** 凭当前版本查询结论的服务身份及仓库授权。 */
   gate?: GateAccess
   /** Worker 只读身份及其获授权的仓库。 */
+  startAccess?: GateAccess
+  hostInfo?: { platform: string; dshVersion: string | null; dbVersion: number; configSource: string }
   findingsAccess?: GateAccess
   /** 操作面板的独立凭据。启用发布或门禁时，插件配置要求提供。 */
   operatorToken?: string
+  defaultDepth?: Depth
   modeForRepo?: (repo: string) => PublishMode
   /** 地图：仓库 → 本地克隆路径。 */
   repoPathFor: (repo: string) => string
@@ -127,6 +130,44 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
       // ---------- 健康检查 ----------
       if (method === 'GET' && path === '/review/api/health') {
         respondJson(response, 200, { ok: true, at: new Date(now()).toISOString() })
+        return
+      }
+
+      if (method === 'GET' && path === '/review/api/doctor') {
+        respondJson(response, 200, { service: 'dsh-review', apiVersion: 1, node: process.version,
+          ...deps.hostInfo, adapterCapabilities: deps.forge.capabilities ?? null,
+          startEnabled: Boolean(deps.startAccess), findingsEnabled: Boolean(deps.findingsAccess) })
+        return
+      }
+
+      if ((method === 'GET' || method === 'POST') && path === '/review/api/start') {
+        response.setHeader('Cache-Control', 'no-store')
+        if (!deps.startAccess) { respondJson(response, 404, { error: 'start_disabled' }); return }
+        if (!authorizedBearer(request.headers.authorization, deps.startAccess.token)) {
+          respondJson(response, 401, { error: 'unauthorized' }); return
+        }
+        const repo = url.searchParams.get('repo') ?? ''
+        const number = url.searchParams.get('pr') ?? ''
+        const pr = Number(number)
+        if (!repo || !/^[1-9][0-9]*$/.test(number) || !Number.isSafeInteger(pr) ||
+            ['repo', 'pr'].some(key => url.searchParams.getAll(key).length !== 1)) {
+          respondJson(response, 400, { error: 'invalid_target' }); return
+        }
+        if (!deps.startAccess.repositories.has(repo)) {
+          respondJson(response, 403, { error: 'repository_forbidden' }); return
+        }
+        let pull
+        try { pull = await deps.forge.getPull(repo, pr) } catch {
+          respondJson(response, 503, { error: 'platform_unavailable' }); return
+        }
+        if (!pull || pull.number !== pr || pull.isOpen !== true || !commitSha.test(pull.baseSha) || !commitSha.test(pull.headSha)) {
+          respondJson(response, 409, { error: 'open_pr_version_unavailable' }); return
+        }
+        const version = { repo, pr, base: pull.baseSha, head: pull.headSha }
+        if (method === 'GET') { respondJson(response, 200, version); return }
+        const result = await createRun(deps, { repo, pr, depth: deps.defaultDepth ?? 'standard',
+          mode: deps.modeForRepo?.(repo) ?? 'record' }, pull)
+        respondJson(response, 200, { ...version, ...result })
         return
       }
 
@@ -254,9 +295,9 @@ export function makeHandler(deps: HttpDeps & { allowedHosts: string[] }) {
   }
 }
 
-async function createRun(deps: HttpDeps, input: { repo: string; pr: number; depth: Depth; mode: PublishMode; expectedRunId?: string }) {
+async function createRun(deps: HttpDeps, input: { repo: string; pr: number; depth: Depth; mode: PublishMode; expectedRunId?: string }, currentPull?: PullDetail) {
   // 面板只给仓库与 PR 号；base/head 必须从平台取，不能猜。
-  const pull = await deps.forge.getPull(input.repo, input.pr)
+  const pull = currentPull ?? await deps.forge.getPull(input.repo, input.pr)
   if (!pull) throw new Error(`找不到 PR ${input.repo}#${input.pr}`)
   const submitted = await deps.scheduler.submit({
     repo: input.repo,

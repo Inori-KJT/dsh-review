@@ -1,18 +1,18 @@
 {
   "name": "dsh-review",
-  "version": "0.0.0",
+  "version": "0.1.0-s8.0",
   "private": true,
   "type": "module",
   "description": "代码评审引擎（T9 阶段：常驻插件与决策包）",
-  "main": "index.mjs",
+  "main": "dist/index.mjs",
   "exports": {
-    ".": "./index.mjs",
-    "./t4": "./spike/t4/index.js",
-    "./t5": "./spike/t5/index.js",
-    "./t6": "./spike/t6/index.js",
-    "./t8": "./spike/t8/index.js",
-    "./s3": "./spike/s3/index.js",
-    "./plugin": "./index.mjs",
+    ".": "./dist/index.mjs",
+    "./t4": "./dist/spike/t4/index.js",
+    "./t5": "./dist/spike/t5/index.js",
+    "./t6": "./dist/spike/t6/index.js",
+    "./t8": "./dist/spike/t8/index.js",
+    "./s3": "./dist/spike/s3/index.js",
+    "./plugin": "./dist/index.mjs",
     "./package.json": "./package.json"
   },
   "dsh": {
@@ -21,10 +21,27 @@
     }
   },
   "scripts": {
-    "test": "node --test \"tests/**/*.test.ts\""
+    "test": "node --test \"tests/**/*.test.ts\"",
+    "build": "tsc -p tsconfig.build.json && node --input-type=module -e \"import { cpSync } from 'node:fs'; cpSync('prompts', 'dist/prompts', { recursive: true })\"",
+    "prepare": "npm run build"
   },
   "devDependencies": {
     "@types/node": "^26.6.7",
     "typescript": "6.0.3"
-  }
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2"
+  },
+  "bin": {
+    "dsh-review": "bin/dsh-review.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "cordis.patch.yml",
+    "docs/s8-client.md"
+  ]
 }

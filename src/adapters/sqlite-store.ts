@@ -136,6 +136,10 @@ export class SqliteStore implements StorePort {
     if (Number(version ?? 0) < SCHEMA_VERSION) this.migrate()
   }
 
+  get schemaVersion(): number {
+    return Number(this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get()?.value)
+  }
+
   private transaction(action: () => void): void {
     this.db.exec('BEGIN IMMEDIATE')
     try {

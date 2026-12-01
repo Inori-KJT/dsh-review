@@ -6,6 +6,8 @@
  * 配置从一个 JSON 文件读，路径由 DSH_REVIEW_CONFIG 给出。不用宿主配置框架，
  * 理由是这个插件的配置项会随调参频繁变化，而文件形式让"改了哪一项"在 git diff 里可见。
  */
+import { createRequire } from 'node:module'
+import { resolve } from 'node:path'
 import { appendFileSync, readFileSync } from 'node:fs'
 
 import { buildDeps, type CliDeps } from './app/cli.ts'
@@ -32,6 +34,7 @@ export interface ReviewConfig {
   /** 允许流水线读取结论的仓库。凭据从 DSH_REVIEW_GATE_TOKEN 读取。 */
   gateRepos?: string[]
   /** 允许 Worker 读取结构化发现的仓库。 */
+  startRepos?: string[]
   findingsRepos?: string[]
   taskIntentSources?: Record<string, string>
   /** 独立的开发机器人账号，用于 GitCode 推送事件的修复轮次归因。 */
@@ -72,7 +75,14 @@ export async function apply(ctx: {
     return
   }
   const config = JSON.parse(readFileSync(configPath, 'utf8')) as ReviewConfig
-  if (!config.stateDir) throw new Error('dsh-review 配置缺少 stateDir')
+  if (typeof config?.stateDir !== 'string' || !config.stateDir.trim()) throw new Error('dsh-review 配置需要 stateDir 路径')
+  if (!config.repos || typeof config.repos !== 'object' || Array.isArray(config.repos) ||
+      Object.entries(config.repos).some(([name, path]) => !name.trim() || typeof path !== 'string' || !path.trim())) {
+    throw new Error('dsh-review repos 必须把仓库名映射到本地克隆路径')
+  }
+  if (config.depth !== undefined && !['quick', 'standard', 'deep'].includes(config.depth)) {
+    throw new Error('dsh-review depth 必须是 quick、standard 或 deep')
+  }
   const gateToken = process.env.DSH_REVIEW_GATE_TOKEN
   const findingsToken = process.env.DSH_REVIEW_FINDINGS_TOKEN
   const scopedAccess = (repos: string[] | undefined, token: string | undefined, field: string) => {
@@ -84,6 +94,8 @@ export async function apply(ctx: {
     if (!token || /[\s,]/.test(token)) throw new Error(field + ' 需要有效的独立查询凭据')
     return { token, repositories: new Set(repos) }
   }
+  const startToken = process.env.DSH_REVIEW_START_TOKEN
+  const startAccess = scopedAccess(config.startRepos, startToken, 'startRepos')
   const gate = scopedAccess(config.gateRepos, gateToken, 'gateRepos')
   const findingsAccess = scopedAccess(config.findingsRepos, findingsToken, 'findingsRepos')
   probe('config loaded: ' + Object.keys(config).join(','))
@@ -102,12 +114,15 @@ export async function apply(ctx: {
   }
   const commented = new Set(config.commentRepos ?? [])
   const operatorToken = process.env.DSH_REVIEW_OPERATOR_TOKEN
-  if ((gate || findingsAccess || commented.size > 0) && !operatorToken) {
+  if ((gate || findingsAccess || startAccess || commented.size > 0) && !operatorToken) {
     throw new Error('启用服务查询或评论发布时需要 DSH_REVIEW_OPERATOR_TOKEN')
   }
   if (operatorToken && operatorToken === gateToken) throw new Error('面板与门禁需使用不同的凭据')
   if (findingsAccess && (findingsToken === operatorToken || findingsToken === gateToken)) {
     throw new Error('Worker、门禁与面板需使用不同的凭据')
+  }
+  if (startAccess && [operatorToken, findingsToken, gateToken].includes(startToken)) {
+    throw new Error('startRepos 需要独立于面板、发现和门禁的凭据')
   }
   const modeForRepo = (repo: string): PublishMode => commented.has(repo) ? 'comment' : 'record'
   if (config.developmentBotLogins !== undefined && (!Array.isArray(config.developmentBotLogins) ||
@@ -115,6 +130,15 @@ export async function apply(ctx: {
     throw new Error('dsh-review developmentBotLogins 必须是平台登录名列表')
   }
 
+  if (typeof ctx.sessionController?.create !== 'function' || typeof ctx.sessionController?.resolveAgent !== 'function' ||
+      typeof ctx.workspaceRegistry?.create !== 'function') {
+    throw new Error('DSH 宿主接口不兼容，需要 sessionController.create/resolveAgent 和 workspaceRegistry.create')
+  }
+  let dshVersion: string | null = null
+  try {
+    const hostRequire = createRequire(resolve(process.argv[1]))
+    dshVersion = hostRequire('@deepseek-ai/dsh/package.json').version
+  } catch { /* Embedded hosts may not expose the DSH CLI package. */ }
   probe('building deps')
   const deps: CliDeps = buildDeps({
     statePath: config.stateDir + '/dsh-review.sqlite',
@@ -136,7 +160,9 @@ export async function apply(ctx: {
     scheduler: deps.scheduler,
     forge: deps.forge,
     gate,
-    findingsAccess,
+    findingsAccess, startAccess, defaultDepth: config.depth,
+    hostInfo: { dshVersion, platform: config.platform ?? 'gitcode', dbVersion: deps.store.schemaVersion,
+      configSource: 'DSH_REVIEW_CONFIG' },
     operatorToken,
     modeForRepo,
     repoPathFor: repo => config.repos[repo] ?? '',

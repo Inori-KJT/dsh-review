@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "allowJs": true,
+    "rewriteRelativeImportExtensions": true,
+    "rootDir": ".",
+    "outDir": "dist"
+  },
+  "include": ["index.mjs", "src/**/*.ts", "spike/t4/index.js", "spike/t5/index.js", "spike/t6/index.js", "spike/t8/index.js", "spike/s3/index.js"]
+}

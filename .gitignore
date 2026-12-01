@@ -4,3 +4,4 @@
 *.sqlite-wal
 *.log
 .DS_Store
+dist/

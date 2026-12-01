@@ -18,21 +18,24 @@ import { stageTable } from '../stages/index.ts'
 import { Scheduler } from './scheduler.ts'
 import { PollingTrigger } from './trigger.ts'
 import type { Depth, PublishMode } from '../core/model.ts'
-import type { ForgePort } from '../core/ports.ts'
+import type { AgentRunner, ForgePort } from '../core/ports.ts'
 
 export interface CliDeps {
   store: SqliteStore
   scheduler: Scheduler
   forge: ForgePort
   vcs: GitCli
-  runner: DshAgentRunner
+  runner: AgentRunner
   close: () => Promise<void>
 }
 
 /** 构造完整依赖。宿主或脚本注入 sessionController 与 workspaceRegistry。 */
-export function buildDeps(input: {
+type RunnerInput =
+  | { runner: AgentRunner; sessionHost?: never }
+  | { sessionHost: ConstructorParameters<typeof DshAgentRunner>[0]; runner?: never }
+
+export function buildDeps(input: RunnerInput & {
   statePath: string
-  sessionHost: ConstructorParameters<typeof DshAgentRunner>[0]
   gitcodeToken?: string
   tokenConfigPath?: string
   platform?: 'gitcode' | 'github'
@@ -61,7 +64,7 @@ export function buildDeps(input: {
     : input.platform === 'github' ? GuardedForge.gitHub({}, writableRepos, readBasis)
       : GuardedForge.gitCode({ token: input.gitcodeToken, tokenConfigPath: input.tokenConfigPath }, writableRepos, readBasis)
   const store = new SqliteStore(input.statePath)
-  const runner = new DshAgentRunner(input.sessionHost, {
+  const runner = input.runner ?? new DshAgentRunner(input.sessionHost, {
     finderPreset: 'dsh-review-finder',
     verifierPreset: 'dsh-review-verifier',
     readOnlyTools: ['glob', 'grep', 'working_directory'],
