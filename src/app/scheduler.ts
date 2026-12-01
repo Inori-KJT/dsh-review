@@ -182,14 +182,14 @@ export class Scheduler {
 
   async gateConclusion(repo: string, pr: number, base: string, head: string, intent: ReviewIntent): Promise<{
     conclusion: ReviewConclusion
-    reason?: 'requirements_missing' | 'requirements_unreviewed' | 'requirements_changed'
+    reason?: 'task_basis_unconfirmed' | 'requirements_missing' | 'requirements_unreviewed' | 'requirements_changed'
   }> {
     const data = await this.currentReview(repo, pr, base, head)
     if (!data?.run) return { conclusion: 'missing' }
     const runId = data.run.id
     const conclusion = reviewConclusion(data.run, data.findings, data.votes)
     if (conclusion !== 'pass') return { conclusion }
-    if (!intent.hasAcceptanceCriteria) return { conclusion: 'needs_human', reason: 'requirements_missing' }
+    if (!intent.hasAcceptanceCriteria) return { conclusion: 'needs_human', reason: intent.taskBasis ? 'task_basis_unconfirmed' : 'requirements_missing' }
     const reviewed = await this.reviewedIntent(runId)
     if ((await this.store.currentRun(repo, pr))?.id !== runId) return { conclusion: 'missing' }
     if (!reviewed) return { conclusion: 'needs_human', reason: 'requirements_unreviewed' }

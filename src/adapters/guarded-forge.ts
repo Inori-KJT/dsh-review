@@ -2,6 +2,7 @@ import type { Finding, PublishMode } from '../core/model.ts'
 import type { ForgePort } from '../core/ports.ts'
 import { GitCodeForge, type GitCodeOptions } from './gitcode-forge.ts'
 import { GitHubForge } from './github-forge.ts'
+import type { ReadTaskBasis } from './task-basis.ts'
 import type { ForgeHttpOptions } from './forge-http.ts'
 
 export class WriteNotAllowed extends Error {
@@ -16,23 +17,26 @@ export class GuardedForge implements ForgePort {
   readonly #writableRepos: ReadonlySet<string>
   readonly #mode: PublishMode
 
-  constructor(forge: ForgePort, writableRepos: Iterable<string> = [], mode: PublishMode = 'record') {
+  readonly #readBasis?: ReadTaskBasis
+
+  constructor(forge: ForgePort, writableRepos: Iterable<string> = [], mode: PublishMode = 'record', readBasis?: ReadTaskBasis) {
+    this.#readBasis = readBasis
     this.#forge = forge
     this.#writableRepos = new Set(writableRepos)
     this.#mode = mode
   }
 
-  static gitCode(options: GitCodeOptions, writableRepos?: readonly string[]): GuardedForge {
-    return new GuardedForge(new GitCodeForge({ ...options, writesEnabled: Boolean(writableRepos?.length) }), writableRepos)
+  static gitCode(options: GitCodeOptions, writableRepos?: readonly string[], readBasis?: ReadTaskBasis): GuardedForge {
+    return new GuardedForge(new GitCodeForge({ ...options, writesEnabled: Boolean(writableRepos?.length) }), writableRepos, 'record', readBasis)
   }
 
-  static gitHub(options: ForgeHttpOptions, writableRepos?: readonly string[]): GuardedForge {
-    return new GuardedForge(new GitHubForge({ ...options, writesEnabled: Boolean(writableRepos?.length) }), writableRepos)
+  static gitHub(options: ForgeHttpOptions, writableRepos?: readonly string[], readBasis?: ReadTaskBasis): GuardedForge {
+    return new GuardedForge(new GitHubForge({ ...options, writesEnabled: Boolean(writableRepos?.length) }), writableRepos, 'record', readBasis)
   }
 
   /** 每次运行单独绑定模式，避免并发运行共享可变的发布权限。 */
   forRun(mode: PublishMode): ForgePort {
-    return new GuardedForge(this.#forge, this.#writableRepos, mode)
+    return new GuardedForge(this.#forge, this.#writableRepos, mode, this.#readBasis)
   }
 
   get capabilities() {
@@ -47,8 +51,11 @@ export class GuardedForge implements ForgePort {
     return await this.#forge.listRecentPushes?.(repo) ?? []
   }
 
-  getPull(repo: string, pr: number) {
-    return this.#forge.getPull(repo, pr)
+  async getPull(repo: string, pr: number) {
+    const pull = await this.#forge.getPull(repo, pr)
+    if (!pull || !this.#readBasis) return pull
+    const taskBasis = await this.#readBasis(repo, pr, pull.author, this.#forge)
+    return taskBasis ? { ...pull, taskBasis } : pull
   }
 
   listComments(repo: string, pr: number, since?: string) {

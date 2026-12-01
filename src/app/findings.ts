@@ -1,6 +1,6 @@
 import type { Finding } from '../core/model.ts'
 import type { ForgePort, StorePort } from '../core/ports.ts'
-import { reviewIntent, sameReviewIntent } from '../core/review-intent.ts'
+import { reviewIntent, sameReviewIntent, taskReference } from '../core/review-intent.ts'
 import { sanitize } from '../core/sanitize.ts'
 import { authorizedBearer, commitSha, type GateAccess } from './gate.ts'
 import type { Scheduler } from './scheduler.ts'
@@ -57,7 +57,7 @@ export async function readFindings(deps: FindingsDeps, authorization: string | u
     if (result.state === 'unavailable') return { status: 409, body: { error: 'review_not_ready', runStatus: result.runStatus } }
     const findings = result.findings.filter(item => !['candidate', 'verified', 'rejected', 'unverified'].includes(item.status))
       .map(workerFinding)
-    return { status: 200, body: { repo, pr, base, head, runId: result.runId, partial: result.partial, findings } }
+    return { status: 200, body: { repo, pr, base, head, runId: result.runId, partial: result.partial, task: taskReference(intent), findings } }
   } catch {
     return error(503, 'review_unavailable')
   }

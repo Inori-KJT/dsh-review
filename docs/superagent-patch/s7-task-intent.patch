@@ -1,0 +1,171 @@
+diff --git a/src/app/api.ts b/src/app/api.ts
+index d422251..9c983e6 100644
+--- a/src/app/api.ts
++++ b/src/app/api.ts
+@@ -30,6 +30,8 @@ export interface PipelineNodeOption { id: string; name: string; ip?: string; run
+ type Delivery = 'injected' | 'pending'
+ 
+ export interface Api {
++  'GET review-intent/:pr': { query: { repo: string; platform: string }; response: {
++    repo: string; platform: string; pr: number; developerLogin: string; basis: ReturnType<typeof import('./review-intent.ts').taskBasis> } }
+   'GET state': { response: StateView }
+   'POST review-operations/:id/retry-pipeline': {body:{challenge:string}; response:{ok:true}}
+   'GET review-operations': { response: import('../review-operations.ts').ReviewRow[] }
+diff --git a/src/app/http.ts b/src/app/http.ts
+index d2ded5a..6e9396d 100644
+--- a/src/app/http.ts
++++ b/src/app/http.ts
+@@ -27,6 +27,7 @@ import { overview } from './views/overview.ts'
+ import { settingsView } from './views/settings.ts'
+ import { sourcesStatus, type SetupState } from './views/sources.ts'
+ import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
++import { taskBasis } from './review-intent.ts'
+ import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
+ import { UpdateError, type PluginUpdater } from './updates.ts'
+ 
+@@ -66,7 +67,7 @@ export interface HttpHost {
+  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
+  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
+  */
+-class RouteError extends Error { constructor(readonly status: 400 | 404, message: string) { super(message) } }
++class RouteError extends Error { constructor(readonly status: 400 | 403 | 404, message: string) { super(message) } }
+ async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
+   let size = 0; const chunks: Buffer[] = []
+   for await (const chunk of req) {
+@@ -172,6 +173,17 @@ function routes(runtime: HttpHost): Routes {
+   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
+   return {
+     'GET state': () => stateView(runtime),
++    'GET review-intent/:pr': ({ params, query }) => {
++      const pr = Number(params.pr)
++      if (!/^[1-9][0-9]*$/.test(params.pr) || !Number.isSafeInteger(pr)) throw new RouteError(400, 'Invalid PR')
++      const { repo, platform } = query
++      if (!repo || (platform !== 'github' && platform !== 'gitcode') || !runtime.configured() ||
++          runtime.deployment.repository.toLowerCase() !== repo.toLowerCase() ||
++          (runtime.deployment.github.platform ?? 'github') !== platform) throw new RouteError(403, 'Repository outside deployment')
++      const allowed = process.env.DSH_REVIEW_INTENT_APPROVERS?.split(',').map(value => value.trim()).filter(Boolean)
++      if (!allowed?.length) throw new RouteError(403, 'Intent export disabled')
++      return { repo, platform, pr, developerLogin: runtime.deployment.github.login, basis: taskBasis(store, repo, platform, pr, new Set(allowed)) }
++    },
+     'POST review-operations/:id/retry-pipeline': async ({params,body}) => {
+       const {challenge}=z.object({challenge:z.string().uuid()}).parse(await body())
+       try { runtime.reviews.retryPipeline(params.id,challenge) } catch(error) {throw new SettingsConflict(String(error))}
+diff --git a/src/app/review-intent.ts b/src/app/review-intent.ts
+new file mode 100644
+index 0000000..57aec51
+--- /dev/null
++++ b/src/app/review-intent.ts
+@@ -0,0 +1,49 @@
++import { githubPage } from '../sources/github-trigger.ts'
++import { pullUrl } from '../sources/review-evidence.ts'
++import type { Store } from './store.ts'
++
++type Basis =
++  | { state: 'unbound' | 'unconfirmed' | 'conflict' | 'unavailable' }
++  | { state: 'confirmed'; ticket: string; confirmedBy: string; confirmation: string; requirement: string;
++      criteria: string; relatedPRs: number[] }
++
++/** Project only explicitly confirmed human messages on the bound ticket. Other ticket data stays local. */
++export function taskBasis(store: Store, repo: string, platform: 'gitcode' | 'github', pr: number, approvers: Set<string>): Basis {
++  const key = 'github:' + pr
++  const thread = store.threads.get(key)
++  if (!thread) return { state: 'unbound' }
++  const expected = githubPage(repo.toLowerCase(), pr, true, platform)
++  if (thread.meta.isPr !== true || typeof thread.meta.url !== 'string' || pullUrl(thread.meta.url) !== expected) return { state: 'unavailable' }
++  const tickets = thread.subscriptions.filter(id => !thread.context?.includes(id)).map(id => store.tickets.get(id))
++  if (tickets.some(t => !t)) return { state: 'unavailable' }
++  const bound = tickets.filter(t => t?.follows?.some(f => f.thread === key && !f.closed))
++  if (!bound.length) return { state: 'unbound' }
++  if (bound.length !== 1) return { state: 'conflict' }
++  const ticket = bound[0]!
++  const ids = new Set([ticket.origin.triggerId, ...ticket.origin.triggerIds])
++  for (const input of ticket.inputs) {
++    if (input.kind === 'trigger' && !input.context) ids.add(input.triggerId)
++  }
++  const latest = new Map<string, { id: string; at: string; text: string }>()
++  for (const id of ids) {
++    const trigger = store.triggers.get(id)
++    if (!trigger) return { state: 'unavailable' }
++    const actor = trigger.actor.source + ':' + trigger.actor.id
++    const text = trigger.text.replace(/\r\n/g, '\n').trim()
++    if (!trigger.human || !approvers.has(actor) || !/^(?:确认评审依据|撤回评审依据)(?:\n|$)/.test(text)) continue
++    if (store.triggers.disposition(id)?.handbacks?.some(item => item.ticketId === ticket.id)) continue
++    const previous = latest.get(actor)
++    if (previous?.at === trigger.at) return { state: 'conflict' }
++    if (!previous || previous.at < trigger.at) latest.set(actor, { id, at: trigger.at, text })
++  }
++  const active = [...latest.entries()].filter(([,entry]) => !entry.text.startsWith('撤回评审依据'))
++  if (active.length > 1) return { state: 'conflict' }
++  if (!active.length) return { state: 'unconfirmed' }
++  const [confirmedBy, entry] = active[0]!
++  const match = /^确认评审依据\n([\s\S]+?)\n## 验收条件\n([\s\S]+?)(?:\n## 相关 PR\n([^\n]+))?$/.exec(entry.text)
++  if (!match || !match[1]!.trim() || !match[2]!.trim() || /^## /m.test(match[2]!)) return { state: 'unconfirmed' }
++  const refs = match[3]?.trim().split(/\s+/) ?? []
++  if (refs.length > 5 || refs.some(ref => !/^#[1-9]\d*$/.test(ref))) return { state: 'unconfirmed' }
++  return { state: 'confirmed', ticket: ticket.id, confirmation: entry.id, confirmedBy, requirement: match[1]!.trim(),
++    criteria: match[2]!.trim(), relatedPRs: refs.map(ref => Number(ref.slice(1))) }
++}
+diff --git a/tests/fixtures/panel-server.ts b/tests/fixtures/panel-server.ts
+index f6692ba..e4523de 100644
+--- a/tests/fixtures/panel-server.ts
++++ b/tests/fixtures/panel-server.ts
+@@ -328,6 +328,7 @@ const updateRefusal = (operation: 'check' | 'test' | 'apply') => server.updateEr
+ 
+ const ROUTES: { [K in keyof Api]: Route<K> } = {
+   'GET state': { answer: stateView },
++  'GET review-intent/:pr': { query: ['repo', 'platform'], answer: ({ params, query }) => ({ repo: query.repo ?? '', platform: query.platform ?? '', pr: Number(params.pr), developerLogin: 'fixture', basis: { state: 'unbound' as const } }) },
+   'POST review-operations/:id/retry-pipeline': { body:true, answer:()=>({ok:true}) },
+   'GET review-operations': { answer: () => server.reviewRows ?? [] },
+   'PUT review-operations/replay': { body: true, answer: () => ({ revision: 1 }) },
+diff --git a/tests/http.spec.ts b/tests/http.spec.ts
+index 407f3c2..aa6d8ce 100644
+--- a/tests/http.spec.ts
++++ b/tests/http.spec.ts
+@@ -188,3 +188,47 @@ it('serves current review evidence and rejects stale or cross-origin panel write
+     expect((await call('GET','review-operations')).body).toEqual([expect.objectContaining({url,assessment:{head:'c1',revision:1,sample:input.sample}})])
+   } finally { store.close(); rmSync(dir,{recursive:true,force:true}) }
+ })
++
++it('S7 projects only confirmed human intent from the bound ticket and follows revisions', async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'task-basis-'))
++  const store = new Store(join(dir, 'db.sqlite'))
++  const saved = process.env.DSH_REVIEW_INTENT_APPROVERS
++  try {
++    const call = serve({ store, configured: () => true, deployment: { repository: 'org/lib', github: { platform: 'gitcode' } } })
++    const read = () => call('GET','review-intent/3?repo=org/lib&platform=gitcode')
++    delete process.env.DSH_REVIEW_INTENT_APPROVERS
++    expect((await read()).status).toBe(403)
++    process.env.DSH_REVIEW_INTENT_APPROVERS = 'chat:alice'
++    expect((await read()).body.basis).toEqual({state:'unbound'})
++    const at = '2026-01-01T10:00:00Z', thread = {source:'github',id:'3'}
++    store.threads.save({ key:'github:3', ref:thread, createdAt:at, meta:{isPr:true,url:'https://gitcode.com/org/lib/merge_requests/3'},
++      subscriptions:['T1'], correlated:[], pending:[] })
++    const source = {source:'chat',id:'orders'}
++    const confirm = { source:'chat', threads:[source], actor:{source:'chat',id:'alice'}, at, human:true, meta:{},
++      id:'c1', text:'确认评审依据\n保留历史订单\n## 验收条件\n过期订单可查。\n## 相关 PR\n#12' }
++    store.triggers.save(confirm)
++    const ticket = { id:'T1',title:'订单',origin:{triggerId:'c1',triggerIds:['c1']},inputs:[], follows:[{thread:'github:3',own:true}],
++      decisionId:'d1', channels:[], undelivered:[], assignments:[], createdAt:at, updatedAt:at,
++      mandate:{strength:'requested',policyVersion:'1',basis:{via:'listed'},actor:confirm.actor,scope:'orders'} }
++    store.tickets.save(ticket as Parameters<typeof store.tickets.save>[0])
++    expect((await read()).body.basis).toEqual({ state:'confirmed',ticket:'T1',confirmation:'c1',confirmedBy:'chat:alice',
++      requirement:'保留历史订单',criteria:'过期订单可查。',relatedPRs:[12] })
++    const next = { ...confirm, id:'c2', at:'2026-01-02T10:00:00Z', text:'撤回评审依据' }
++    store.triggers.save({ ...next, human:false })
++    const stored = store.tickets.get('T1')!
++    const input = { kind:'trigger' as const,id:'i2',triggerId:'c2',at:next.at }
++    store.tickets.save({ ...stored,inputs:[input] })
++    expect((await read()).body.basis).toMatchObject({confirmation:'c1'})
++    store.triggers.save(next)
++    store.tickets.save({ ...stored,inputs:[{ ...input, context:true }] })
++    expect((await read()).body.basis).toMatchObject({confirmation:'c1'})
++    store.tickets.save({ ...stored,inputs:[input] })
++    expect((await read()).body.basis).toEqual({state:'unconfirmed'})
++    expect((await call('GET','review-intent/3?repo=other/lib&platform=gitcode')).status).toBe(403)
++  } finally {
++    if (saved === undefined) delete process.env.DSH_REVIEW_INTENT_APPROVERS
++    else process.env.DSH_REVIEW_INTENT_APPROVERS = saved
++    store.close()
++    rmSync(dir,{recursive:true,force:true})
++  }
++})

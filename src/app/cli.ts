@@ -9,6 +9,7 @@
  *
  * 它只调同一套 core 与 adapters，不复制逻辑；面板将来调的 HTTP 接口也一样。
  */
+import { taskBasisReader } from '../adapters/task-basis.ts'
 import { GitCli } from '../adapters/git-cli.ts'
 import { GuardedForge } from '../adapters/guarded-forge.ts'
 import { SqliteStore } from '../adapters/sqlite-store.ts'
@@ -36,6 +37,7 @@ export function buildDeps(input: {
   tokenConfigPath?: string
   platform?: 'gitcode' | 'github'
   repoPaths: Record<string, string>
+  taskIntentSources?: Record<string, string>
   writableRepos?: readonly string[]
   maxConcurrent?: number
   /**
@@ -48,10 +50,16 @@ export function buildDeps(input: {
 }): CliDeps {
   const vcs = new GitCli({ token: input.gitcodeToken })
   const writableRepos = input.writableRepos ?? []
+  const sources = input.taskIntentSources
+  if (sources !== undefined && (!sources || typeof sources !== 'object' || Array.isArray(sources) ||
+      Object.keys(sources).some(repo => !Object.hasOwn(input.repoPaths, repo)))) {
+    throw new Error('taskIntentSources 必须按已配置的仓库指定工单来源')
+  }
+  const readBasis = sources && taskBasisReader(sources, input.platform ?? 'gitcode')
   const forge = input.forge
-    ? new GuardedForge(input.forge, writableRepos)
-    : input.platform === 'github' ? GuardedForge.gitHub({}, writableRepos)
-      : GuardedForge.gitCode({ token: input.gitcodeToken, tokenConfigPath: input.tokenConfigPath }, writableRepos)
+    ? new GuardedForge(input.forge, writableRepos, 'record', readBasis)
+    : input.platform === 'github' ? GuardedForge.gitHub({}, writableRepos, readBasis)
+      : GuardedForge.gitCode({ token: input.gitcodeToken, tokenConfigPath: input.tokenConfigPath }, writableRepos, readBasis)
   const store = new SqliteStore(input.statePath)
   const runner = new DshAgentRunner(input.sessionHost, {
     finderPreset: 'dsh-review-finder',

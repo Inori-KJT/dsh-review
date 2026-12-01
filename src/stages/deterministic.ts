@@ -28,7 +28,10 @@ export const collect: StageFn = async (state, deps) => {
     }
     const intent = pull ? reviewIntent(pull) : undefined
     state.intent = intent
-    if (!intent?.hasAcceptanceCriteria && !state.notes.includes(MISSING_CRITERIA)) state.notes.push(MISSING_CRITERIA)
+    if (!intent?.hasAcceptanceCriteria) {
+      const note = intent?.taskBasis ? '工单依据缺失、不可读取或与 PR 验收要求有差异。代码评审继续，需求达成待确认。' : MISSING_CRITERIA
+      if (!state.notes.includes(note)) state.notes.push(note)
+    }
     if (state.run.since && (!intent || !sameReviewIntent(state.priorIntent, intent))) {
       state.run.since = undefined
     }

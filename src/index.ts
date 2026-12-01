@@ -33,6 +33,7 @@ export interface ReviewConfig {
   gateRepos?: string[]
   /** 允许 Worker 读取结构化发现的仓库。 */
   findingsRepos?: string[]
+  taskIntentSources?: Record<string, string>
   /** 独立的开发机器人账号，用于 GitCode 推送事件的修复轮次归因。 */
   developmentBotLogins?: string[]
   /** 只监听这些仓库；缺省为 repos 的全部键。 */
@@ -121,6 +122,7 @@ export async function apply(ctx: {
       sessionController: ctx.sessionController, workspaceRegistry: ctx.workspaceRegistry, on: ctx.on?.bind(ctx),
     },
     repoPaths: config.repos,
+    taskIntentSources: config.taskIntentSources,
     platform: config.platform,
     tokenConfigPath: config.tokenConfigPath,
     writableRepos: config.commentRepos,

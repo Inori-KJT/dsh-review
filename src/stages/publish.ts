@@ -104,6 +104,8 @@ export const publish: StageFn = async (state, deps) => {
     held.length ? [`${held.length} 项需人工确认，详见评审面板。`, ...held.map(finding => `- ${heldFindingLabel(finding)}`)].join('\n') : '',
     state.overflow || state.skippedPaths.length ? '本轮评审存在未覆盖范围，详见评审面板。' : '',
     state.intent?.hasAcceptanceCriteria ? '' : '缺少可用的验收条件，需求达成情况待确认。',
+    state.intent?.taskBasis?.state === 'confirmed'
+      ? `工单 ${state.intent.taskBasis.ticket}，确认记录 ${state.intent.taskBasis.confirmation}。相关 PR：${state.intent.taskBasis.relatedPRs.map(n => '#' + n).join('、') || '无'}。` : '',
   ].filter(Boolean).join('\n\n')
   await deps.forge.postSummary(repo, pr, `${sanitize(body).text}\n\n${marker}`)
   return undefined

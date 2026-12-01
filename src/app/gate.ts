@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 
 import type { ForgePort, PullDetail } from '../core/ports.ts'
-import { reviewIntent, sameReviewIntent } from '../core/review-intent.ts'
+import { reviewIntent, sameReviewIntent, taskReference } from '../core/review-intent.ts'
 import type { Scheduler } from './scheduler.ts'
 
 export interface GateAccess {
@@ -56,7 +56,7 @@ export async function readGate(deps: GateDeps, authorization: string | undefined
     const after = await forge.getPull(repo, pr)
     if (!matchesVersion(after, pr, base, head)) return denied(409, 'stale_version')
     if (!sameReviewIntent(intent, reviewIntent(after))) return denied(409, 'stale_requirements')
-    return { status: 200, body: { repo, pr, base, head, ...result, allowed: result.conclusion === 'pass' } }
+    return { status: 200, body: { repo, pr, base, head, ...result, ...(intent.taskBasis ? { task: taskReference(intent) } : {}), allowed: result.conclusion === 'pass' } }
   } catch {
     return denied(503, 'review_unavailable')
   }

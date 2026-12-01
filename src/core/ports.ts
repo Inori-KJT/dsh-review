@@ -59,6 +59,7 @@ export interface RepositoryPush {
 export interface PullDetail extends PullSummary {
   title: string
   description: string
+  taskBasis?: import('./review-intent.ts').TaskBasis
   isOpen?: boolean
 }
 

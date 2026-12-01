@@ -52,3 +52,33 @@ npm test
 ### 待验证与下一步
 
 本轮验证服务端读取，未调用付费模型。Worker 在何时补读、如何确认工单委派，以及只在群聊或 Issue 里出现的任务意图如何交接，仍待开发。下一轮从一个 PR 描述为空、工单已有经确认验收条件的场景开始。S7 完成标签待整步验收。
+
+## 第 3 轮 · 工单意图与当前结论
+
+**结论。** 已验证空 PR 描述可使用绑定工单内人确认的需求。两个服务在隔离环境中通过 HTTP 对接。相同代码提交上，确认内容改变、两处验收条件出现差异或来源离线，原有通过结论均不能放行。
+
+**约束与权衡。** 工单页面会截短消息预览，因此 SA 侧补丁从工单关联的原始事件取依据。只投递指定人员显式确认的需求及引用。这个选择使依据可撤回、可追溯，代价是确认人需要发一条格式明确的消息，两个版本的表述不一致时也需要复核。DR 只认宿主为该仓配置的回环地址，同仓旧 PR 取自该仓的适配器。每次读当前 PR 会多一次 SA 请求及每个被引用旧 PR 的一次读取，延迟未测。
+
+**改动。** 补丁与操作说明在 `docs/superagent-patch/`。DR 的 `src/adapters/task-basis.ts` 读取并校验来源，`guarded-forge.ts`、`cli.ts`、`index.ts` 负责接入。核心需求快照、评审输入、运行记录、发布前校验、查询门禁和 Worker 查询共用同一依据。引用包括工单、确认记录、确认人和旧 PR。模型收到同仓旧 PR 的标题和描述作为背景。需求快照变化可使旧评审失效，记录里保留审查当时的依据。
+
+**验证。** 新增用例最初复现两个错误，空描述时没有验收依据、PR 与工单有分歧时仍判定有可用验收依据。修复后，DR 全量测试与两份类型检查均通过。导师版快照隔离副本通过补丁适用性检查、类型检查和三个相关测试文件。首次运行隔离用例时副本缺少打包资源，补齐原快照的 skills、prompts 与 locale 后完成测试。
+
+```text
+npm test
+ℹ tests 221
+ℹ pass 221
+ℹ fail 0
+ℹ skipped 0
+
+node_modules/.bin/vitest run tests/http.spec.ts tests/pr-workflow.spec.ts tests/github-pr-verify.spec.ts
+Test Files  3 passed (3)
+Tests  39 passed (39)
+```
+
+运行 `scripts/s7-ticket-smoke.mjs`，使用实际 SA 工单库、两个真实 HTTP 服务、DR SQLite 和有两个提交的本地 Git。测试用程序写入合成工单与确认事件，代码平台和模型由替身提供。保留相同代码提交，只更新确认事件，再使 PR 条件与工单不同，最后关闭 SA 服务并重新进行代码评审。下列为原始输出。
+
+```json
+{"prDescriptionInitiallyEmpty":true,"initial":{"state":"confirmed","ticket":"T1","confirmation":"m1","confirmedBy":"chat:alice","relatedPRs":[12]},"initialAllowed":true,"sameHeadChange":"requirements_changed","conflict":"needs_confirmation","sourceOffline":"unavailable","platformWrites":0}
+```
+
+**待验证。** 实际群聊的消息投递、真实模型按需求判定代码、原版 SA 的兼容性、团队宿主部署和实际平台强制阻断仍待各自验收。本轮没有外部模型消费或平台写操作。下一轮接通 Worker 的送达与晚绑定补读。
