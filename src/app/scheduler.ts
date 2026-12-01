@@ -206,7 +206,7 @@ export class Scheduler {
       if (['queued', 'running', 'paused'].includes(run.status)) return { state: 'pending' as const }
       if (run.status !== 'done') return { state: 'unavailable' as const, runStatus: run.status }
       if (!sameReviewIntent(await this.reviewedIntent(run.id), intent)) return { state: 'stale_requirements' as const }
-      return { state: 'ready' as const, runId: run.id, partial: Boolean(run.partial),
+      return { state: 'ready' as const, runId: run.id, mode: run.mode, partial: Boolean(run.partial),
         findings: await this.store.listFindings(run.id) }
     })
   }

@@ -39,3 +39,32 @@ git apply /mnt/data/zhaochi/dsh-review/docs/superagent-patch/s7-task-intent.patc
 ```bash
 node --experimental-transform-types scripts/s7-ticket-smoke.mjs /path/to/patched-superagent
 ```
+
+## 将已完成的评审送给工单 Worker
+
+在隔离的 SA 源码根目录应用 `s7-worker-delivery.patch` 并重新构建。原版已在 `8c32a9d` 实测 Worker 收取路径。导师版已在 `0.1.43` 实测，可先应用前节的工单意图补丁再应用本补丁。只安装 Worker 补丁即可验证从 DR 到 SA 的投递方向。
+
+```bash
+git apply --check /mnt/data/zhaochi/dsh-review/docs/superagent-patch/s7-worker-delivery.patch
+git apply /mnt/data/zhaochi/dsh-review/docs/superagent-patch/s7-worker-delivery.patch
+```
+
+DR 侧把仓库加入已有的 `findingsRepos` 并配置已有的只读接口令牌。升级 DR 后再启用 SA 的读取配置。SA 宿主使用下列环境变量。
+
+| 变量 | 用途 |
+| --- | --- |
+| `DSH_REVIEW_WORKER_ORIGIN` | DR 的回环地址，如 `http://127.0.0.1:3083`，填写实际端口，省略路径及末尾斜线。 |
+| `DSH_REVIEW_WORKER_REPOSITORY` | 本实例允许接收发现的一个仓库，如 `github:acme/widgets`。导师版 GitCode 使用 `gitcode:组织/仓库`。 |
+| `DSH_REVIEW_FINDINGS_TOKEN` | 与 DR 约定的只读令牌，区别于平台、裁决和门禁凭据。 |
+| `DSH_REVIEW_BOT_LOGIN` | 独立评审账号的登录名。SA 忽略它的评论、行内回复和评审正文，结构化内容从 DR 读取。 |
+| `DSH_REVIEW_DELEGATORS` | 可选。除 PR 作者外，允许代表团队委派的个人账号，以英文逗号分隔。 |
+
+人写的 PR 由作者或配置的负责人在本 PR 的会话评论中单独发送 `@开发机器人登录名 处理评审意见`。撤回时发送一条新的 `@开发机器人登录名 撤回评审委派`。委派要进入绑定的工单。SA 按平台身份区分人和机器人，个人账号必须可以区分发言人。撤回影响后续投递，已开始的操作仍按工单处理。
+
+绑定事务提交后，SA 主动补读。随后按 SA 原有 PR 轮询节奏补送。读到新发现时再查一次平台版本和本地绑定。只记录模式用于观察。普通意见写明作者可自行取舍，阻断意见要求修复或说明理由。待人工裁决项的正文由 DR 保管。导师版测试使用新工单且未配置内置 `executor.reviewer`。已有内置评审任务仍由原工作流处理，切换时应从新工单开始。本次接收路径不负责协调两个同时发布意见的评审器。
+
+从 DR 仓库运行下列命令，参数是已应用补丁且装好开发依赖的 SA 副本。命令用本地 HTTP、SQLite、SA 工单和会话收件箱测试，无需平台账号。可选参数 `--flash` 会用宿主环境中的 `DEEPSEEK_API_KEY` 向官方 Flash 发送一次合成收件记录，限制输出为 180 tokens。代理环境可使用 Node 25 的 `NODE_USE_ENV_PROXY=1`。
+
+```bash
+node --experimental-transform-types scripts/s7-delivery-smoke.mjs /path/to/patched-superagent
+```

@@ -1,0 +1,411 @@
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+index 184ea54..6360a27 100644
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -366,2 +366,3 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
++| `src/sources/review-delivery.ts` | Deliver current dsh-review findings to the delegated ticket on binding and polling |
+ | `src/sources/github-pull.ts` | The pull request rules: which pull requests a Ticket follows (`claimPull`, `observePull`), the closes it reports to the Engine, and `pullEndNotices`, the chat notice of a Ticket that ended merged or closed |
+@@ -409,2 +410,3 @@ Some generic modules still refer directly to GitHub or Feishu:
+ | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
++| `tests/review-delivery.spec.ts` | Worker delivery, duplicate suppression, restart and human delegation |
+ | `tests/sources.spec.ts` | The Feishu and GitHub Sources on a `SourceContext`: translation, polls and read positions, the pull request rules, health |
+diff --git a/src/app/source-context.ts b/src/app/source-context.ts
+index 6f06016..ff36788 100644
+--- a/src/app/source-context.ts
++++ b/src/app/source-context.ts
+@@ -1,3 +1,3 @@
+ /** Scoped runtime context exposed to each Source kind, isolating Sources from direct Store or Engine access. */
+-import type { EngineForSources, ReceiveResult, Trigger } from '../core/index.ts'
++import type { Engine, EngineForSources, ReceiveResult, Trigger } from '../core/index.ts'
+ import type { Deployment } from '../deployment.ts'
+@@ -11,5 +11,5 @@ import type { Store } from './store.ts'
+ export interface SourceContextDeps {
+-  readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
++  readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'> & Partial<Pick<Store, 'afterCommit'>>
+   readonly outbox: Pick<Outbox, 'send'>
+-  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed'>
++  readonly engine: Pick<EngineForSources, 'bindThread' | 'threadClosed'> & Partial<Pick<Engine, 'note'>>
+   readonly commands: Commands
+@@ -46,2 +46,3 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
+     receive: trigger => deps.receive(trigger),
++    afterCommit: work => { store.afterCommit?.(work) },
+     atomic: work => store.atomic(work),
+@@ -61,2 +62,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
+       open: () => store.tickets.open(),
++      handedBack: (id, ticket) => store.triggers.disposition(id)?.handbacks?.some(item => item.ticketId === ticket) ?? false,
++      reviewNote: (id, text, inputId) => {
++        if (!deps.engine.note) throw new Error('Missing ticket note capability')
++        deps.engine.note(id, text, inputId)
++      },
+       bindThread: (id, thread, own) => { deps.engine.bindThread(id, thread, own) },
+diff --git a/src/core/engine.ts b/src/core/engine.ts
+index c2198ad..956fc7e 100644
+--- a/src/core/engine.ts
++++ b/src/core/engine.ts
+@@ -220,3 +220,3 @@ export class Engine {
+    */
+-  note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text)) }
++  note(ticketId: string, text: string, inputId?: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text, inputId)) }
+   /**
+diff --git a/src/core/tickets.ts b/src/core/tickets.ts
+index 21376e1..a7dbfda 100644
+--- a/src/core/tickets.ts
++++ b/src/core/tickets.ts
+@@ -394,3 +394,3 @@ export class Tickets extends EnginePart {
+    */
+-  note(ticketId: string, text: string): Ticket {
++  note(ticketId: string, text: string, inputId?: string): Ticket {
+     const ticket = this.require(ticketId)
+@@ -398,3 +398,3 @@ export class Tickets extends EnginePart {
+     const at = this.now()
+-    this.addInput(ticket, { id: key('input', ticketId, 'note', at, text), kind: 'note', text, at })
++    this.addInput(ticket, { id: inputId ?? key('input', ticketId, 'note', at, text), kind: 'note', text, at })
+     return this.require(ticketId)
+diff --git a/src/sources/github-pull.ts b/src/sources/github-pull.ts
+index 87976b5..84e0311 100644
+--- a/src/sources/github-pull.ts
++++ b/src/sources/github-pull.ts
+@@ -5,2 +5,3 @@ import type { Deployment } from '../deployment.ts'
+ import { sameName } from '../infra/text.ts'
++import { syncReview } from './review-delivery.ts'
+ import type { SourceContext } from './host.ts'
+@@ -67,2 +68,3 @@ export async function observePull(ctx: SourceContext, pr: Pull): Promise<boolean
+   ctx.threads.describe(`github:${pr.number}`, { facts: { autoMerge: !ended && pr.auto_merge != null ? AUTO_MERGE_ON : null } })
++  if (!ended) await syncReview(ctx, pr)
+   return ended
+@@ -73,2 +75,5 @@ function bind(ctx: SourceContext, ticketId: string, pr: Pull, own: boolean): voi
+     ctx.threads.patch(`github:${pr.number}`, { number: pr.number, isPr: true, url: pr.html_url, prAuthor: pr.user.login })
++    if (process.env.DSH_REVIEW_WORKER_ORIGIN) ctx.afterCommit?.(() => {
++      void syncReview(ctx, pr)
++    })
+   })
+diff --git a/src/sources/github-trigger.ts b/src/sources/github-trigger.ts
+index fffd86d..3a83e7a 100644
+--- a/src/sources/github-trigger.ts
++++ b/src/sources/github-trigger.ts
+@@ -65,2 +65,9 @@ const author = (user: { login: string; type?: string }, agent: string) =>
+ export function commentTrigger(comment: GithubComment, ref: PullRef, kind: 'conversation' | 'inline' | 'review', agent: string): Trigger {
++  const trigger = normalizeComment(comment, ref, kind, agent)
++  const reviewer = process.env.DSH_REVIEW_BOT_LOGIN
++  if (!reviewer || !sameName(comment.user.login, reviewer)) return trigger
++  const { addressed, ...rest } = trigger
++  return { ...rest, text: '', human: false }
++}
++function normalizeComment(comment: GithubComment, ref: PullRef, kind: 'conversation' | 'inline' | 'review', agent: string): Trigger {
+   const at = comment.updated_at ?? comment.submitted_at ?? comment.created_at ?? new Date().toISOString()
+diff --git a/src/sources/host.ts b/src/sources/host.ts
+index 20f2088..3969ee3 100644
+--- a/src/sources/host.ts
++++ b/src/sources/host.ts
+@@ -42,2 +42,3 @@ export interface SourceContext {
+   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
++  afterCommit?(work: () => void): void
+   atomic<T>(work: () => T): T
+@@ -56,2 +57,4 @@ export interface SourceContext {
+     open(): Ticket[]
++    handedBack?(triggerId: string, ticketId: string): boolean
++    reviewNote?(id: string, text: string, inputId: string): void
+     /** Binds an open ticket to follow a Source Thread (`own` when opened by the ticket) so the Thread's close, not a ready report, ends the ticket. */
+diff --git a/src/sources/review-delivery.ts b/src/sources/review-delivery.ts
+new file mode 100644
+index 0000000..c21328c
+--- /dev/null
++++ b/src/sources/review-delivery.ts
+@@ -0,0 +1,118 @@
++import { z } from 'zod'
++import { key, waitsForPerson, type ThreadFacts, type Ticket } from '../core/index.ts'
++import type { SourceContext } from './host.ts'
++import { agentPull, readPull, ticketBranch, type Pull } from './github-pull.ts'
++
++const sha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
++const location = z.object({
++  path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(),
++})
++const actionable = z.object({
++  id: z.string().min(1), deliveryKey: z.string().min(1), status: z.enum(['shown', 'blocking']),
++  title: z.string(), trigger: z.string(), outcome: z.string(), location, evidence: z.array(location),
++})
++const notice = z.object({
++  id: z.string(), status: z.enum(['held', 'awaiting_adjudication', 'stale', 'dismissed', 'resolved', 'published']),
++})
++const responseSchema = z.object({
++  repo: z.string(), pr: z.number().int(), head: sha, base: sha, runId: z.string().min(1),
++  mode: z.enum(['record', 'comment', 'block']), partial: z.boolean(), findings: z.array(z.union([actionable, notice])),
++})
++
++function eligible(ctx: SourceContext, pull: Pull): Ticket | undefined {
++  const threadKey = 'github:' + pull.number
++  const thread = ctx.threads.get(threadKey)
++  if (pull.state !== 'open' || pull.merged || !thread || thread.meta.url !== pull.html_url) return
++  const tickets = ctx.tickets.open().filter(t => thread.subscriptions.includes(t.id) && !thread.context?.includes(t.id) &&
++    t.follows?.some(f => f.thread === threadKey && !f.closed))
++  if (tickets.length !== 1 || waitsForPerson(tickets[0]!)) return
++  const ticket = tickets[0]!
++  if (agentPull(pull, ctx.deployment)) {
++    return ticketBranch(ticket, pull.head.ref) && ticket.follows?.some(f => f.thread === threadKey && f.own) ? ticket : undefined
++  }
++  // Only a human's explicit delegation on THIS PR can authorize work on another author's code.
++  const owner = pull.user.login.toLowerCase()
++  const leads = (process.env.DSH_REVIEW_DELEGATORS ?? '').toLowerCase().split(',').map(v => v.trim())
++  const login = ctx.deployment.github.login.toLowerCase()
++  const ids = new Set([ticket.origin.triggerId, ...ticket.origin.triggerIds])
++  for (const item of ticket.inputs) if (item.kind === 'trigger' && !item.context) ids.add(item.triggerId)
++  let newest = -Infinity
++  let delegated = false
++  for (const id of ids) {
++    const t = ctx.triggers.get(id)
++    if (!t?.human || t.source !== 'github' || t.actor.source !== 'github' || t.meta.kind !== 'conversation' ||
++        t.meta.isPr !== true || t.meta.number !== pull.number || t.addressed !== 'mention' ||
++        !t.threads.some(ref => ref.source === 'github' && ref.id === String(pull.number)) ||
++        t.url?.split('#')[0]?.toLowerCase() !== pull.html_url.toLowerCase()) continue
++    const actor = t.actor.id.toLowerCase()
++    if (ctx.tickets.handedBack?.(id, ticket.id)) continue
++    if (actor === login || actor === process.env.DSH_REVIEW_BOT_LOGIN?.toLowerCase() || (actor !== owner && !leads.includes(actor))) continue
++    const text = t.text.trim().toLowerCase()
++    const grant = text === '@' + login + ' 处理评审意见'
++    if (!grant && text !== '@' + login + ' 撤回评审委派') continue
++    const at = Date.parse(t.at)
++    if (at > newest) {
++      newest = at
++      delegated = grant
++    } else if (at === newest && !grant) delegated = false
++  }
++  return delegated ? ticket : undefined
++}
++
++/** Read through the configured local DR service, then recheck the live PR and ticket before committing an input. */
++export async function syncReview(ctx: SourceContext, pull: Pull): Promise<void> {
++  if (!process.env.DSH_REVIEW_WORKER_ORIGIN) return
++  try {
++    await deliver(ctx, pull, process.env.DSH_REVIEW_WORKER_ORIGIN)
++  } catch {
++    ctx.threads.describe('github:' + pull.number, { facts: { reviewDelivery: { value: 'dsh-review unavailable. Polling will retry.' } } })
++    return
++  }
++  const facts = ctx.threads.get('github:' + pull.number)?.meta.facts as ThreadFacts | undefined
++  if (facts?.reviewDelivery) {
++    ctx.threads.describe('github:' + pull.number, { facts: { reviewDelivery: null } })
++  }
++}
++
++async function deliver(ctx: SourceContext, pull: Pull, origin: string): Promise<void> {
++  const repo = ctx.deployment.repository
++  const platform = 'platform' in ctx.deployment.github ? ctx.deployment.github.platform ?? 'github' : 'github'
++  if (process.env.DSH_REVIEW_WORKER_REPOSITORY?.toLowerCase() !== (platform + ':' + repo).toLowerCase()) return
++  const expected = 'https://' + platform + '.com/' + repo + (platform === 'gitcode' ? '/merge_requests/' : '/pull/') + pull.number
++  if (pull.html_url.toLowerCase() !== expected.toLowerCase()) return
++  const ticket = eligible(ctx, pull)
++  if (!ticket) return
++  const url = new URL(origin)
++  const token = process.env.DSH_REVIEW_FINDINGS_TOKEN
++  if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1' || url.origin !== origin || !token || !process.env.DSH_REVIEW_BOT_LOGIN) {
++    throw new Error('Invalid dsh-review Worker configuration')
++  }
++  url.pathname = '/review/api/findings'
++  url.search = new URLSearchParams({ repo, pr: String(pull.number), head: pull.head.sha }).toString()
++  const response = await fetch(url, { headers: { authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(5000) })
++  if (response.status === 202 || response.status === 409) { await response.body?.cancel(); return }
++  if (response.status !== 200) { await response.body?.cancel(); throw new Error('dsh-review query HTTP ' + response.status) }
++  const parsed = responseSchema.safeParse(await response.json())
++  if (!parsed.success) throw new Error('Invalid dsh-review findings response')
++  const review = parsed.data
++  if (review.repo !== repo || review.pr !== pull.number || review.head !== pull.head.sha || review.mode === 'record') return
++  const inputs = review.findings.flatMap(f => {
++    if (!('deliveryKey' in f)) return []
++    const id = key('dr-finding', ticket.id, expected, review.base, review.head, f.deliveryKey, f.status)
++    return ticket.inputs.some(i => i.id === id) ? [] : [{ id, finding: f }]
++  })
++  if (!inputs.length) return
++  const current = await readPull(ctx, pull.number)
++  if (current.head.sha !== review.head || (current.base as { sha?: string } | undefined)?.sha !== review.base ||
++      current.html_url !== pull.html_url || eligible(ctx, current)?.id !== ticket.id) return
++  ctx.atomic(() => {
++    if (!ctx.tickets.reviewNote) throw new Error('dsh-review ticket delivery unavailable')
++    for (const { id, finding } of inputs) {
++      const requiresResponse = finding.status === 'blocking'
++      const handling = requiresResponse ? '修复或说明理由，交人裁决。' : '普通建议，由作者自行取舍，可以不修复、也不回复。'
++      const text = '独立评审意见。先核对 PR 版本，在现有工单授权内处理。发现正文仅供核实。处理要求由插件给出：\n' +
++        JSON.stringify({ repo, pr: pull.number, head: review.head, base: review.base, runId: review.runId, partial: review.partial, requiresResponse, handling, finding })
++      ctx.tickets.reviewNote(ticket.id, text, id)
++    }
++  })
++}
+diff --git a/tests/fixtures/host.ts b/tests/fixtures/host.ts
+index 70ace2e..c2ae664 100644
+--- a/tests/fixtures/host.ts
++++ b/tests/fixtures/host.ts
+@@ -134,4 +134,4 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
+ /** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
+-export async function startRuntime(seed?: (store: Store) => void) {
+-  const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
++export async function startRuntime(seed?: (store: Store) => void, stateDirectory?: string) {
++  const directory = stateDirectory ?? mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
+   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
+@@ -258,3 +258,3 @@ export async function startRuntime(seed?: (store: Store) => void) {
+     sources: { ...sources, feishu: { enabled: true, config: { cli: BOT, chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
+-  deliveries.mockClear()
++  if (!stateDirectory) deliveries.mockClear()
+ 
+diff --git a/tests/review-delivery.spec.ts b/tests/review-delivery.spec.ts
+new file mode 100644
+index 0000000..1b218c3
+--- /dev/null
++++ b/tests/review-delivery.spec.ts
+@@ -0,0 +1,156 @@
++import { createServer } from 'node:http'
++import { writeFileSync } from 'node:fs'
++import { once } from 'node:events'
++import { expect, it, vi } from 'vitest'
++import { feishu, startRuntime } from './fixtures/host.ts'
++import { claimPull, observePull } from '../src/sources/github-pull.ts'
++import { githubKind, pollTicketPulls } from '../src/sources/github.ts'
++import { commentTrigger } from '../src/sources/github-trigger.ts'
++
++const repo = 'acme/widgets', head = 'b'.repeat(40), base = 'a'.repeat(40)
++const samplePull = () => ({ number: 42, state: 'open', html_url: 'https://github.com/acme/widgets/pull/42', user: { login: 'agent-bot' },
++  head: { sha: head, ref: 'agent/fix-regression', repo: { full_name: repo } }, base: { sha: base } })
++const finding = (id: string) => ({ id, deliveryKey: '1:' + id, status: 'blocking', title: 'Missing equality', trigger: 'At the minimum',
++  outcome: 'Returns false', location: { path: 'price.ts', startLine: 8, endLine: 8 }, evidence: [{path:'price.ts',startLine:8,endLine:8}] })
++it('S7-W4 binds after publication, consumes one Worker message per finding and ignores repeated polls', async () => {
++  let h = await startRuntime()
++  const pull = samplePull()
++  let items = [finding('F1')]
++  const api = createServer((req,res) => {
++    if (req.headers.authorization !== 'Bearer fixture-read' || new URL(req.url!, 'http://local').searchParams.get('head') !== head) {
++      res.writeHead(403).end(); return
++    }
++    res.setHeader('Content-Type','application/json')
++    res.end(JSON.stringify({repo, pr:42, base, head, runId:'r1', mode:'comment', partial:false, findings:items}))
++  })
++  api.listen(0,'127.0.0.1'); await once(api,'listening')
++  const port = (api.address() as {port:number}).port
++  try {
++    vi.stubEnv('DSH_REVIEW_WORKER_ORIGIN','http://127.0.0.1:' + port)
++    vi.stubEnv('DSH_REVIEW_WORKER_REPOSITORY','github:' + repo)
++    vi.stubEnv('DSH_REVIEW_BOT_LOGIN','review-bot')
++    vi.stubEnv('DSH_REVIEW_FINDINGS_TOKEN','fixture-read')
++    const { ticket, sessionId } = await h.acceptedTicket(feishu('s7', 'Fix the minimum'))
++    let ctx = h.runtime.context(githubKind)
++    pull.head.ref = 'agent/' + ticket.execution!.name
++    vi.spyOn(ctx.commands, 'api').mockResolvedValue(pull as never)
++    expect(claimPull(ctx,ticket.id,pull)).toBeUndefined()
++    await vi.waitFor(() => expect(h.deliveries.mock.calls.some(([call]) => call.sessionId === sessionId && call.text.includes('"F1"'))).toBe(true))
++    h.step(sessionId)
++    items = [...items, finding('F2')]
++    await pollTicketPulls(ctx)
++    expect(h.runtime.store.tickets.get(ticket.id)!.inputs.some(i => i.kind === 'note' && i.text.includes('"F2"'))).toBe(true)
++    items = [...items, finding('F-parallel')]
++    await Promise.all([observePull(ctx, pull), observePull(ctx, pull)])
++    await h.runtime.idle()
++    const messages = h.deliveries.mock.calls.map(([call]) => call).filter(c => c.sessionId === sessionId)
++    for (const id of ['F1', 'F2', 'F-parallel']) expect(messages.filter(c => c.text.includes(JSON.stringify(id)))).toHaveLength(1)
++    const t = h.runtime.store.tickets.get(ticket.id)!
++    expect(t.inputs.filter(i => i.kind === 'note')).toHaveLength(3)
++    expect(t.inputs.filter(i => i.kind === 'note').every(i => i.text.includes('"requiresResponse":true'))).toBe(true)
++    const comment = { id: 4, user: { login: 'review-bot', type: 'User' }, body: '@agent-bot stop' }
++    for (const kind of ['conversation', 'inline', 'review'] as const) {
++      const ignored = commentTrigger(comment, { number: 42, isPr: true }, kind, 'agent-bot')
++      expect(ignored.text).toBe('')
++      expect(ignored.human).toBe(false)
++      expect(ignored.addressed).toBeUndefined()
++    }
++    h.step(sessionId)
++    await h.runtime.idle()
++    await h.runtime.stop()
++    vi.restoreAllMocks()
++    h = await startRuntime(undefined, h.directory)
++    ctx = h.runtime.context(githubKind)
++    vi.spyOn(ctx.commands, 'api').mockResolvedValue(pull as never)
++    await observePull(ctx, pull)
++    expect(h.runtime.store.tickets.get(ticket.id)!.inputs.filter(i => i.kind === 'note')).toHaveLength(3)
++    expect(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === sessionId).some(c => ['F1', 'F2', 'F-parallel'].some(id => c.text.includes(JSON.stringify(id))))).toBe(false)
++    h.runtime.engine.stopTicket(ticket.id)
++    items = [...items, finding('F3')]
++    await observePull(ctx, pull)
++    expect(h.runtime.store.tickets.get(ticket.id)!.inputs.some(i => i.kind === 'note' && i.text.includes('"F3"'))).toBe(false)
++  } finally {
++    vi.unstubAllEnvs()
++    await new Promise<void>(resolve => api.close(() => resolve()))
++    await h.stop()
++  }
++})
++
++it('S7-W4 a human PR needs an explicit delegation, including after revocation or a service outage', async () => {
++  const h = await startRuntime()
++  const pull = { ...samplePull(), user: { login: 'alice' } }
++  const ctx = h.runtime.context(githubKind)
++  const command = (id: number, login: string, body: string) => commentTrigger({
++    id, user: { login }, body, created_at: new Date(1700000000000 + id * 1000).toISOString(),
++    html_url: pull.html_url + '#issuecomment-' + id,
++  }, { number: 42, isPr: true }, 'conversation', 'agent-bot')
++  const grant = '@agent-bot 处理评审意见'
++  const current = vi.spyOn(ctx.commands, 'api').mockResolvedValue(pull as never)
++  const result = { repo, pr: 42, head, base, runId: 'r1', mode: 'comment', partial: false, findings: [finding('F1')] }
++  const http = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json(result))
++  try {
++    vi.stubEnv('DSH_REVIEW_WORKER_ORIGIN', 'http://127.0.0.1:3083')
++    vi.stubEnv('DSH_REVIEW_WORKER_REPOSITORY', 'github:' + repo)
++    vi.stubEnv('DSH_REVIEW_BOT_LOGIN', 'review-bot')
++    vi.stubEnv('DSH_REVIEW_FINDINGS_TOKEN', 'fixture-read')
++    const { ticket } = await h.acceptedTicket(command(1, 'alice', '@agent-bot 检查构建'))
++    expect(claimPull(ctx, ticket.id, pull)).toBeUndefined()
++    h.runtime.receive(command(2, 'other', grant))
++    await observePull(ctx, pull)
++    expect(http).not.toHaveBeenCalled()
++    h.runtime.receive(command(3, 'alice', grant))
++    await h.runtime.idle()
++    vi.stubEnv('DSH_REVIEW_WORKER_REPOSITORY', 'github:other/repo')
++    await observePull(ctx, pull)
++    expect(http).not.toHaveBeenCalled()
++    vi.stubEnv('DSH_REVIEW_WORKER_REPOSITORY', 'github:' + repo)
++    http.mockResolvedValueOnce(new Response(null, { status: 503 }))
++    await observePull(ctx, pull)
++    const notes = () => h.runtime.store.tickets.get(ticket.id)!.inputs.filter(i => i.kind === 'note')
++    expect(notes()).toHaveLength(0)
++    expect(ctx.threads.get('github:42')!.meta.facts).toHaveProperty('reviewDelivery')
++    result.mode = 'record'
++    await observePull(ctx, pull)
++    expect(notes()).toHaveLength(0)
++    result.mode = 'comment'
++    current.mockResolvedValueOnce({ ...pull, head: { ...pull.head, sha: 'c'.repeat(40) } } as never)
++    await observePull(ctx, pull)
++    expect(notes()).toHaveLength(0)
++    await observePull(ctx, pull)
++    expect(notes()).toHaveLength(1)
++    h.runtime.receive(command(4, 'alice', '@agent-bot 撤回评审委派'))
++    await h.runtime.idle()
++    result.findings.push(finding('F2'))
++    await observePull(ctx, pull)
++    expect(notes()).toHaveLength(1)
++  } finally {
++    vi.unstubAllEnvs()
++    await h.stop()
++  }
++})
++
++it.skipIf(!process.env.DSH_REVIEW_TEST_ORIGIN)('S7-W4 reads a completed review from dsh-review into the assigned session', async () => {
++  const h = await startRuntime()
++  try {
++    vi.stubEnv('DSH_REVIEW_WORKER_ORIGIN', process.env.DSH_REVIEW_TEST_ORIGIN!)
++    vi.stubEnv('DSH_REVIEW_WORKER_REPOSITORY', 'github:' + repo)
++    vi.stubEnv('DSH_REVIEW_BOT_LOGIN', 'review-bot')
++    vi.stubEnv('DSH_REVIEW_FINDINGS_TOKEN', 'fixture-read')
++    const { ticket, sessionId } = await h.acceptedTicket(feishu('s7-real', 'Fix the minimum'))
++    const pull = samplePull()
++    pull.head.ref = 'agent/' + ticket.execution!.name
++    const ctx = h.runtime.context(githubKind)
++    vi.spyOn(ctx.commands, 'api').mockResolvedValue(pull as never)
++    expect(claimPull(ctx, ticket.id, pull)).toBeUndefined()
++    await vi.waitFor(() => expect(h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === sessionId).some(c => c.text.includes('"runId"'))).toBe(true))
++    const text = h.deliveries.mock.calls.map(([c]) => c).filter(c => c.sessionId === sessionId).find(c => c.text.includes('"runId"'))!.text
++    expect(text).toContain(process.env.DSH_REVIEW_TEST_FINDING!)
++    expect(text).toContain('"requiresResponse":false')
++    expect(text).toContain('"path":"src/a.ts"')
++    h.step(sessionId)
++    if (process.env.DSH_REVIEW_TEST_RECEIPT) writeFileSync(process.env.DSH_REVIEW_TEST_RECEIPT, text)
++  } finally {
++    vi.unstubAllEnvs()
++    await h.stop()
++  }
++})

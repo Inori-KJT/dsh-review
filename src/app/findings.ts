@@ -19,7 +19,7 @@ function workerFinding(finding: Finding) {
   const evidence = finding.causalEvidence.map(item => ({ path: item.path, startLine: item.startLine, endLine: item.endLine }))
   const fields = [path, finding.title, finding.trigger, finding.outcome, ...evidence.map(item => item.path)]
   if (fields.some(text => !sanitize(text).clean)) return { ...reference, status: 'held' }
-  return { ...reference, severity: finding.severity, title: finding.title, trigger: finding.trigger,
+  return { ...reference, deliveryKey: `${finding.fingerprintVersion}:${finding.fingerprint}`, severity: finding.severity, title: finding.title, trigger: finding.trigger,
     outcome: finding.outcome, location: { path, startLine, endLine }, evidence }
 }
 
@@ -57,7 +57,7 @@ export async function readFindings(deps: FindingsDeps, authorization: string | u
     if (result.state === 'unavailable') return { status: 409, body: { error: 'review_not_ready', runStatus: result.runStatus } }
     const findings = result.findings.filter(item => !['candidate', 'verified', 'rejected', 'unverified'].includes(item.status))
       .map(workerFinding)
-    return { status: 200, body: { repo, pr, base, head, runId: result.runId, partial: result.partial, task: taskReference(intent), findings } }
+    return { status: 200, body: { repo, pr, base, head, runId: result.runId, mode: result.mode, partial: result.partial, task: taskReference(intent), findings } }
   } catch {
     return error(503, 'review_unavailable')
   }

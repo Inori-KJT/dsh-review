@@ -169,3 +169,12 @@ index 407f3c2..aa6d8ce 100644
 +    rmSync(dir,{recursive:true,force:true})
 +  }
 +})
+diff --git a/docs/007-architecture.md b/docs/007-architecture.md
+--- a/docs/007-architecture.md
++++ b/docs/007-architecture.md
+@@ -356,4 +356,5 @@
+ | `src/app/tools/pipeline.ts` | The pipeline verification tools of a worker Session: the `worktable-pipeline` cordis service client (in-process, falling back to the worktable web API) and `pipeline_list`/`pipeline_get`/`pipeline_save`/`pipeline_run`/`pipeline_status`/`pipeline_log`/`pipeline_wait`. `pipeline_get`/`pipeline_save` read and upsert one whole definition through the service's `get`/`save` (older service versions lack them, and the tools say so), while the HTTP fallback reads `/api/worktable/pipeline` and PUTs `/api/worktable/pipeline/save-one` with the definition it replaces as `basePipeline`. Registered only while `pipeline.verification` is on; `pipeline_run` without a pipeline argument resolves `pipeline.defaultPipeline`, and without environments/strategy arguments uses the current superagent node allocation and `pipeline.defaultStrategy`; it hands each accepted run and its optional share content (the page's 执行记录 → 分享) to a caller-provided observer, and `pipelineRunShareText` renders that share format; `pipeline_status` carries the run's `logs_archive` directory (and archived `logFile` paths on history stage rows) so the model can read full stage logs once the live log window is gone, and `pipeline_log` accepts run_id alone to return the whole run directory and state (logs_archive is null if unrecorded); with an optional stage it returns that archive path for both live and unavailable logs, refreshing status once if the run exits during log lookup; tool output uses `logs_archive` while the worktable backend retains its internal `archive` field; `environments()` lists the worktable nodes for the panel (only active superagent assignments via the service or its dedicated HTTP endpoint) |
+ | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
++| `src/app/review-intent.ts` | Resolve the human-confirmed review basis for a bound pull request |
+ | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
+ | `src/app/updates.ts` | GitCode release settings and checks, verified package downloads, and one-at-a-time bundle installation through the host Plugin Manager |

@@ -14,7 +14,8 @@ const access = { repositories: new Set([repo]), token }
 
 interface WorkerReply {
   runId: string
-  findings: { id: string; status: string; location?: { path: string }; evidence?: unknown[] }[]
+  mode: string
+  findings: { id: string; status: string; deliveryKey?: string; location?: { path: string }; evidence?: unknown[] }[]
 }
 
 async function ready(response: Response) {
@@ -70,6 +71,9 @@ test('S7-W2 当前发现返回证据和处置状态，需求变更时旧意见�
   assert.equal(result.runId, runId)
   assert.equal(result.findings.length, 1)
   const [item] = result.findings
+  assert.equal(result.mode, 'record')
+  const [stored] = await ctx.store.listFindings(runId)
+  assert.equal(item.deliveryKey, `${stored.fingerprintVersion}:${stored.fingerprint}`)
   assert.equal(item.status, 'shown')
   assert.equal(item.location?.path, 'src/a.ts')
   assert.deepEqual(item.evidence, [{ path: 'src/a.ts', startLine: 15, endLine: 15 }])
