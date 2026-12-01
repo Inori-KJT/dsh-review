@@ -61,3 +61,33 @@ GitCode 的 PR 列表提供了 head，推送者由仓库事件 API 提供。适�
 {"label":"s6 SuperAgent fixture merged by owner","pr":10,"head":"ee87e348dee105ebd110e62c688620436167d687","target":"s6/sa-base-1796030690993","merge":"e5ac6bd7ebc285ea038fb8621e1ffa0edd139868"}
 {"label":"GET v5 /protect_branches","http":200,"result":[]}
 ```
+
+## 第 5 轮 · 真实 Worker 的本地修复与平台准备
+
+**结论。** 已验证 DeepSeek Flash 在原生 DSH 会话里，能接收导师版 SA 工单投递的阻断意见，核对提交、按发现编号改代码，随后由 DR 在新提交上独立复审。真实 GitCode 上的本轮新 PR、实际操作员裁决和平台审批仍待验收。
+
+**约束与权衡。** 本次从已有工单开始，测试程序建立工单、运行中的任务和对应会话。SA 使用实际 SQLite、Engine、Effects、DshExecutor 和 Sessions，DR 使用实际 HTTP 查询、Git 只读副本、SQLite、调度器和门禁结论。两端通过本地合成 PR 关联。Worker 的读取和编辑工具只针对一个测试文件，实际执行工具的模型为官方 `deepseek-flash`。测试程序提交模型留下的文件，并对新提交发起复审。评审端用可执行的三个金额用例代替评审模型，因此此实验衡量工单处理与版本切换，不衡量模型找缺陷的准确率。
+
+**必要的检查。** Worker 必须在同一会话中先读代码，再携带本次发现的完整编号和当前提交号作出修改。测试端独立计算金额比门槛小、相等和比门槛大的三个结果。只有提交后的代码同时满足这三个条件、旧版读取返回 409、DR 新版结论通过，本次运行才成功。
+
+| 实测项 | 结果 |
+| --- | --- |
+| DSH 会话 | `worker-0ad7b491-b2aa-4307-be18-64978c037471`，1 次读文件、1 次成功修改 |
+| 发现 | `run-1b8ce2f9-4540-40a3-a7f3-2a426cf72dde:f-0a0105901e1622a2ce33a0f017a14db74f3661dc` |
+| 合成提交 | 修复前 `420d5d6e508f`，修复后 `2ada622dc627` |
+| 低于、等于、高于门槛 | 修复前 `false false true`，修复后 `false true true` |
+| DR | 旧评审 `needs_fix`，切换后按旧提交读取 HTTP 409。新评审 `run-da0f7f7a-5480-490e-b90f-26db406ccfa3` 得到 `pass` |
+| 模型用量 | 3 次请求，4,786 输入、335 输出，合计 5,121 tokens |
+| 开发回归 | DR 全量 221 项测试通过，两份 TypeScript 配置检查通过 |
+
+首次接线时，Node 的默认模式无法加载导师版带参数属性的 TypeScript 源码，已给隔离的 DSH 子进程启用类型转换。第二个问题是测试程序读 Git 内容时去掉了末尾换行，已使合成代码校验支持两种结尾。第三个问题是测试评审器给不同核实调用复用了会话编号，DR 按一票计，未达到阻断条件。修正测试评审器的会话身份后，用同一判据得到上述结果。这些调试均发生在向模型发送消息之前。
+
+在容器的 DR 仓库根目录，设置环境变量 `DEEPSEEK_API_KEY` 后可执行以下命令。启动器只把一次性回环凭据传入 Worker 宿主，将官方请求限制在 6 次以内，每次输入体最多 24,000 字节、输出最多 512 tokens。运行结束会清理临时工作区。环境有代理时使用 Node 25 的 `--use-env-proxy`。
+
+```bash
+node --use-env-proxy scripts/s6-worker-repair/run.mjs \
+  ../dsh-smoke.x1a4xS/tools/node_modules/.bin/dsh \
+  /tmp/dsh-s7-delivery.YBOCva/mentor
+```
+
+**平台进度。** 已从公开 GitCode 测试仓核对既有 PR #7 和 #10 的作者与已合并状态。另从真实 `main` 的 `05139a5` 克隆出本轮专用本地仓，位于 `/mnt/data/zhaochi/.dsh-review-s4/round5-live/checkout`。本地已准备测试基线 `394c579`、供人类作者场景使用的规则变更 `efa6a61`、供 SA 场景使用的门槛缺陷 `21656c0`。这三个提交均未推送。两份 GitCode 凭据的内存缓存均为空。授权恢复后，在该测试仓建立新 PR，再以新 PR 的真实编号和提交重走协作流程。独立操作员需要亲自完成裁决和审批。S6 完成标签继续待验。
