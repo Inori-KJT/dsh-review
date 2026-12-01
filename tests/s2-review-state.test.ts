@@ -62,7 +62,7 @@ function fixture(t: TestContext) {
   const scheduler = new Scheduler({ store, table: stageTable, deps: { forge, vcs: new GitCli(), agents: decisions } })
   function updatePull(headSha: string, changeSource?: PullDetail['changeSource']) {
     details[7] = {
-      number: 7, baseSha, headSha, author: 'fixture', title: 'Preserve fee calculations',
+      number: 7, baseSha, headSha, isOpen: true, author: 'fixture', title: 'Preserve fee calculations',
       description: '## Acceptance Criteria\n- Preserve the direction of the fee and documented rounding.',
       updatedAt: new Date().toISOString(), changeSource,
     }

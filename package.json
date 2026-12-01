@@ -1,6 +1,6 @@
 {
   "name": "dsh-review",
-  "version": "0.1.0-s10.0",
+  "version": "0.1.0-s10.1",
   "private": true,
   "type": "module",
   "description": "代码评审引擎（T9 阶段：常驻插件与决策包）",
@@ -55,6 +55,7 @@
     "docs/s8-client.md",
     "client",
     "docs/s9-panel.md",
-    "docs/s10-preflight.md"
+    "docs/s10-preflight.md",
+    "scripts/check-review-gate.mjs"
   ]
 }

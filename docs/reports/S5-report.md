@@ -107,3 +107,54 @@
 ```
 
 这份历史输出来自修正前的回放。零条发现由测试替身提供。
+
+## 续建第 9 轮 · 安装包与实际合并入口核对
+
+**结论。** 新候选包已在干净 DSH profile 安装启动，并从安装目录对两个真实开放 PR 成功执行实时查询。当前版本通过、旧提交拒绝、服务停机拒绝均已复核。平台普通合并的强制约束仍待验收，S5 保留未签收状态。
+
+### 公开可复核的证据
+
+2026-12-01 UTC 从 GitCode 官方 API 读回以下状态。#5 的需求变更、DR 拒绝和普通合并 HTTP 200 来自同一份历史实验记录。本轮重新读取的是其已合并状态和目标提交。各项证据的观测位置不同。
+
+| 条件 | 插件查询或测试脚本 | 代码平台普通合并 |
+| --- | --- | --- |
+| 验收条件变化，源提交不变 | #5 当时的实时结论为 requirements_changed | 既有实测 HTTP 200。本轮读回 #5 已合并，目标提交为 ea97e8c651a0。 |
+| 只有无关检查成功 | #6 当时没有 DR 评审记录 | #6 当时的仓主可合并检查为真，增加必需代码审查后，未批准时仓主普通合并 HTTP 405。只凭无关检查成功时的普通合并请求返回值仍待测。 |
+| 当前代码通过 | 本轮 #11、#12 的安装版查询均退出 0 | #7 曾由获授权合并人在查询通过后成功合并。本轮读回 #7 已合并；#11、#12 仍开放。 |
+| 提交过期 | 本轮 #12 旧 head 返回 409，安装版查询退出 1 | 同配置普通合并请求返回值待测。 |
+| 服务失联 | 在各自当前版本刚通过后关闭本地服务，#11、#12 的安装版查询均退出 1 | 保留先前成功状态时的普通合并请求返回值待测。 |
+| GitHub | 本地适配器契约已测。本轮公开读取源码仓成功。 | 待指定获授权的隔离目标，验证真实评论、状态与合并返回值。 |
+
+GitCode 公共设置列出了通用流水线通过、评审人数等条件。GitHub 规则允许设置必需检查及来源。仅凭规则描述无法确认某个仓的普通合并会实时核对变化的任务依据。[GitCode PR 设置](https://docs.gitcode.com/docs/help/home/org_project/project_manage/project_settings/pr_settings/) · [GitHub 规则](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets)
+
+本轮通过公开 GET 读取平台 PR，通过只读快照复用 S6 已有 SQLite 审查记录，通过新安装包启动查询服务和命令。未调用模型，未创建、批准或合并远端 PR。安装包实测结果摘录如下。
+
+```text
+#11  efa6a6160222  exit 0  当前版本评审通过
+#11  efa6a6160222  exit 1  无法实时读取评审结论（停服）
+#12  26626518e599  exit 0  当前版本评审通过
+#12  21656c0cc3f6  exit 1  评审服务拒绝放行（HTTP 409）
+#12  26626518e599  exit 1  无法实时读取评审结论（停服）
+```
+
+### 本地错误与修复
+
+1. 门禁原先把平台遗漏 PR 状态当成仍可放行。新回归用例先得到 HTTP 200、allowed=true。修复后，前后两次平台读取只要任一次无法确认 PR 开放，就返回 409。
+2. 第一次读到通过、等待平台第二次读取时，同提交可能已重新送审。回归用例先复现仍返回 allowed=true。修复后，准备返回通过时重读当前内部结论，重审中的记录得到 allowed=false。查完到平台实际合并仍有时间窗口。
+3. 先前的安装包遗漏了 README 中供 CI 调用的实时查询脚本。新包已包含该脚本。对照真实 PR 的五次检查均从只装运行依赖的目录执行。
+
+修复后全量 235 项通过，0 失败、0 跳过，S5 专项 15 项通过，两份类型检查通过。新包也在干净 DSH 0.2.2-alpha.3 profile 启动，doctor 返回 API 1、数据库版本 2。该启动检查关闭了自动扫描。版本为 `0.1.0-s10.1`，安装包位于 `/mnt/data/zhaochi/dsh-review-0.1.0-s10.1.tgz`，SHA-256 为 `3ac73d2fe9348b1957e3863e777fae66c040710efdba6d25a9dae1530f2d0f96`。
+
+```bash
+cd /mnt/data/zhaochi/dsh-review
+npm test
+node --test tests/s5*.test.ts
+node_modules/.bin/tsc -p tsconfig.json
+node_modules/.bin/tsc -p tsconfig.pure.json
+client=$(mktemp -d)
+npm install --prefix "$client" --omit=dev ../dsh-review-0.1.0-s10.1.tgz
+node --use-env-proxy scripts/s5-gitcode-readback.mjs ../.dsh-review-s4/round5-live "$client/node_modules/dsh-review"
+git log -1 --oneline --grep='S5:'
+```
+
+**约束与下一步。** 本轮公开读取 GitCode 保护列表和 PR 项目设置均收到 401。两个指定身份的容器凭据缓存均为空。GitHub CLI 与 Git 凭据助手也未提供登录。本轮在两个平台的远端写入次数均为零。下一项是恢复 GitCode 测试身份后在新隔离分支执行缺少的普通合并请求，并核对配置回滚。S11 的独立成员安装、升级、回滚和逐档试运行仍待验收。

@@ -9,7 +9,7 @@ CLI 和 MCP 都连接本机正在运行的 DR 服务。DR 查代码平台、创�
 ```bash
 npm ci
 npm pack
-npm install --prefix "$HOME/review-client" ./dsh-review-0.1.0-s10.0.tgz
+npm install --prefix "$HOME/review-client" ./dsh-review-0.1.0-s10.1.tgz
 export PATH="$HOME/review-client/node_modules/.bin:$PATH"
 dsh-review --version
 ```
@@ -75,3 +75,14 @@ env_vars = ["DSH_REVIEW_URL", "DSH_REVIEW_START_TOKEN", "DSH_REVIEW_FINDINGS_TOK
 ## 更换模型执行器
 
 进程内装配可向 `buildDeps` 注入实现核心 `AgentRunner.run` 契约的 runner；默认宿主传入 sessionHost 创建 DSH 执行器。两条路径均经过同一个 Scheduler。CLI 与 MCP 不选择模型，也不持有模型密钥。可重放的替代执行器示例在 `tests/fixtures/s8-service.mjs`。
+
+## 从安装包核对合并前结论
+
+从 S10.1 候选包起，受控 CI 或合并人可以从自己的安装目录执行查询脚本。服务负责人需在 DR 配置的 `gateRepos` 启用该仓库，并为调用方提供独立的 `DSH_REVIEW_GATE_TOKEN`。从平台读取目标和源提交的完整 SHA，在受信目录运行以下命令。
+
+```bash
+node "$HOME/review-client/node_modules/dsh-review/scripts/check-review-gate.mjs" \
+  "$DSH_REVIEW_URL" "$REPO" "$PR" "$BASE_SHA" "$HEAD_SHA"
+```
+
+退出 0 表示 DR 对这次查询的版本和验收依据给出通过。退出非零时应暂停合并并核对原因。普通合并按钮是否强制执行这次查询，要按平台和目标仓实测。GitCode 测试仓曾在验收条件改变后接受旧绿灯，现阶段适合只记录、发评论和合并人实时核对。

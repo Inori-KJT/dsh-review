@@ -69,6 +69,30 @@ test('读结果期间平台切换版本时拒绝过期结果', async () => {
   assert.deepEqual(response, { status: 409, body: { allowed: false, error: 'stale_version' } })
 })
 
+test('S5 门禁在前后任一次读取无法确认 PR 仍开放时拒绝旧通过记录', async () => {
+  for (const unknownAt of [1, 2]) {
+    let reads = 0
+    const response = await readGate({
+      gate,
+      forge: { getPull: async () => ({ ...version(), isOpen: ++reads === unknownAt ? undefined : true }) },
+      scheduler: { gateConclusion: async () => ({ conclusion: 'pass' }) },
+    }, authorization, query())
+    assert.deepEqual(response, { status: 409, body: { allowed: false, error: 'stale_version' } })
+  }
+})
+
+test('S5 平台复核期间同版本重审，旧通过不能覆盖当前待审状态', async () => {
+  let reads = 0
+  const response = await readGate({
+    gate,
+    forge: { getPull: async () => { reads++; return version() } },
+    scheduler: { gateConclusion: async () => ({ conclusion: reads === 1 ? 'pass' : 'missing' }) },
+  }, authorization, query())
+  assert.equal(response.status, 200)
+  assert.equal(response.body.allowed, false)
+  assert.equal('conclusion' in response.body && response.body.conclusion, 'missing')
+})
+
 test('读结果期间同一提交的验收条件发生变化时拒绝放行', async () => {
   let reads = 0
   const response = await readGate({

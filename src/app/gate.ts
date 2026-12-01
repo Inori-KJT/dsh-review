@@ -27,7 +27,7 @@ export function authorizedBearer(authorization: string | undefined, token: strin
 }
 
 function matchesVersion(pull: PullDetail | undefined, pr: number, base: string, head: string): pull is PullDetail {
-  return pull?.number === pr && pull.isOpen !== false && pull.baseSha === base && pull.headSha === head
+  return pull?.number === pr && pull.isOpen === true && pull.baseSha === base && pull.headSha === head
 }
 
 const denied = (status: number, error: string) => ({ status, body: { allowed: false, error } })
@@ -57,10 +57,12 @@ export async function currentGate({ forge, scheduler }: GateDeps, repo: string, 
     const before = await forge.getPull(repo, pr)
     if (!matchesVersion(before, pr, base, head)) return denied(409, 'stale_version')
     const intent = reviewIntent(before)
-    const result = await scheduler.gateConclusion(repo, pr, base, head, intent)
+    let result = await scheduler.gateConclusion(repo, pr, base, head, intent)
     const after = await forge.getPull(repo, pr)
     if (!matchesVersion(after, pr, base, head)) return denied(409, 'stale_version')
     if (!sameReviewIntent(intent, reviewIntent(after))) return denied(409, 'stale_requirements')
+    // 平台读取可能耗时数秒，同版本也可能在此期间重审或重新裁决。
+    if (result.conclusion === 'pass') result = await scheduler.gateConclusion(repo, pr, base, head, intent)
     return { status: 200, body: { repo, pr, base, head, ...result, ...(intent.taskBasis ? { task: taskReference(intent) } : {}), allowed: result.conclusion === 'pass' } }
   } catch {
     return denied(503, 'review_unavailable')
