@@ -11,7 +11,7 @@
  */
 import { DatabaseSync } from 'node:sqlite'
 import type {
-  Feedback, Finding, Run, RunEvent, RunStatus, StageExec, Vote,
+  ConfigVersion, Depth, Feedback, Finding, Run, RunEvent, RunStatus, StageExec, Vote,
 } from '../core/model.ts'
 import type { StorePort } from '../core/ports.ts'
 
@@ -127,13 +127,40 @@ CREATE TABLE IF NOT EXISTS config_versions (
 export class SqliteStore implements StorePort {
   private readonly db: DatabaseSync
 
-  constructor(path: string) {
+  constructor(path: string, initialDepth: Depth = 'standard') {
     this.db = new DatabaseSync(path)
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA busy_timeout = 5000')
     this.db.exec(DDL)
     const version = this.db.prepare("SELECT value FROM schema_meta WHERE key = 'version'").get()?.value
     if (Number(version ?? 0) < SCHEMA_VERSION) this.migrate()
+    // Do not attribute historical runs to a snapshot that did not exist at the time.
+    this.db.prepare(`INSERT INTO config_versions(revision,json,author,at)
+      SELECT COALESCE((SELECT MAX(config_revision) FROM runs),0)+1, ?, 'DSH', ?
+      WHERE NOT EXISTS (SELECT 1 FROM config_versions)`).run(
+      JSON.stringify({ depth: initialDepth, note: '首次登记宿主默认档位' }), new Date().toISOString())
+
+  }
+
+  private configFrom(row: Record<string, unknown>): ConfigVersion {
+    const data = JSON.parse(String(row.json))
+    return { ...data, revision: Number(row.revision), author: String(row.author), at: String(row.at) }
+  }
+
+  async activeConfig(): Promise<ConfigVersion> {
+    return this.configFrom(this.db.prepare('SELECT * FROM config_versions ORDER BY revision DESC LIMIT 1').get()!)
+  }
+
+  async configVersions(): Promise<ConfigVersion[]> {
+    return this.db.prepare('SELECT * FROM config_versions ORDER BY revision DESC').all().map(row => this.configFrom(row))
+  }
+
+  async appendConfig(version: ConfigVersion, expected: number): Promise<boolean> {
+    const { revision, author, at, ...settings } = version
+    const result = this.db.prepare(`INSERT INTO config_versions(revision,json,author,at)
+      SELECT ?,?,?,? WHERE (SELECT MAX(revision) FROM config_versions)=?`)
+      .run(revision, JSON.stringify(settings), author, at, expected)
+    return result.changes === 1
   }
 
   get schemaVersion(): number {
@@ -244,14 +271,20 @@ export class SqliteStore implements StorePort {
     )
   }
 
-  async listRuns(filter?: { statuses?: RunStatus[]; limit?: number }): Promise<Run[]> {
+  async listRuns(filter?: { statuses?: RunStatus[]; limit?: number; offset?: number; repo?: string; pr?: number }): Promise<Run[]> {
     const statuses = filter?.statuses
     const limit = filter?.limit ?? 100
-    const sql = statuses && statuses.length > 0
-      ? `SELECT * FROM runs WHERE status IN (${statuses.map(() => '?').join(',')}) ORDER BY rowid DESC LIMIT ?`
-      : 'SELECT * FROM runs ORDER BY rowid DESC LIMIT ?'
-    const params = statuses && statuses.length > 0 ? [...statuses, limit] : [limit]
-    const rows = this.db.prepare(sql).all(...params) as Array<Record<string, unknown>>
+    const where: string[] = []
+    const params: Array<string | number> = []
+    if (statuses?.length) {
+      where.push(`status IN (${statuses.map(() => '?').join(',')})`)
+      params.push(...statuses)
+    }
+    if (filter?.repo) { where.push('repo = ?'); params.push(filter.repo) }
+    if (filter?.pr !== undefined) { where.push('pr = ?'); params.push(filter.pr) }
+    const sql = 'SELECT * FROM runs ' + (where.length ? 'WHERE ' + where.join(' AND ') : '') +
+      ' ORDER BY rowid DESC LIMIT ? OFFSET ?'
+    const rows = this.db.prepare(sql).all(...params, limit, filter?.offset ?? 0)
     return rows.map(toRun)
   }
 

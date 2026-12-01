@@ -141,6 +141,7 @@ export async function apply(ctx: {
   } catch { /* Embedded hosts may not expose the DSH CLI package. */ }
   probe('building deps')
   const deps: CliDeps = buildDeps({
+    initialDepth: config.depth,
     statePath: config.stateDir + '/dsh-review.sqlite',
     sessionHost: {
       sessionController: ctx.sessionController, workspaceRegistry: ctx.workspaceRegistry, on: ctx.on?.bind(ctx),
@@ -160,7 +161,7 @@ export async function apply(ctx: {
     scheduler: deps.scheduler,
     forge: deps.forge,
     gate,
-    findingsAccess, startAccess, defaultDepth: config.depth,
+    findingsAccess, startAccess, repositories: Object.keys(config.repos),
     hostInfo: { dshVersion, platform: config.platform ?? 'gitcode', dbVersion: deps.store.schemaVersion,
       configSource: 'DSH_REVIEW_CONFIG' },
     operatorToken,
@@ -181,7 +182,6 @@ export async function apply(ctx: {
     onPushEventProblem: (repo, message) => ctx.logger?.warn('dsh-review %s：%s', repo, message),
     repoPathFor: repo => config.repos[repo] ?? '',
     targets,
-    depth: config.depth ?? 'standard',
     modeForRepo,
     start: runId => deps.scheduler.start(runId),
   })

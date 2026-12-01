@@ -91,7 +91,7 @@ export class PollingTrigger {
           headSha: pull.headSha,
           repoPath: this.options.repoPathFor(target.repo),
           since,
-          depth: this.options.depth ?? 'standard',
+          depth: this.options.depth,
           mode: this.options.modeForRepo?.(target.repo) ?? this.options.mode ?? 'record',
           reviewKind: 'bug',
           round,

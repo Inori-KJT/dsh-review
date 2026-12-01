@@ -10,7 +10,7 @@
  * 已提交的结果保留，运行记 cancelled。这样取消本身也是可审计的。
  */
 import { randomUUID } from 'node:crypto'
-import type { ActorType, Depth, Finding, PublishMode, ReviewConclusion, ReviewKind, Run, StageId, Verdict, Vote } from '../core/model.ts'
+import type { ActorType, ConfigVersion, Depth, Finding, PublishMode, ReviewConclusion, ReviewKind, Run, StageId, Verdict, Vote } from '../core/model.ts'
 import type { ForgePort, StorePort } from '../core/ports.ts'
 import { newRun, runPipeline, type PipelineState, type RunDeps, type StageTable } from '../core/run.ts'
 import { invariantCircuitBreaker, MAX_ROUNDS } from '../core/invariants.ts'
@@ -129,11 +129,12 @@ export class Scheduler {
       const stopReason = repairLimit ? 'repair_limit' : circuit?.allowed === false ? 'daily_limit'
         : existing && automatic ? 'old_version' : undefined
 
+      const config = await this.store.activeConfig()
       const state = newRun({
         id: this.nextId(), target: { kind: 'pr', repo, pr }, repoPath: request.repoPath,
-        repo, pr, baseSha, headSha, since, depth: request.depth ?? 'standard',
+        repo, pr, baseSha, headSha, since, depth: request.depth ?? config.depth,
         mode: request.mode ?? 'record', reviewKind: request.reviewKind ?? 'bug',
-        round, trigger, configRevision: request.configRevision ?? before?.configRevision, now: this.now(),
+        round, trigger, configRevision: request.configRevision ?? config.revision, now: this.now(),
       })
       const run = state.run
       run.recordId = existing?.recordId ?? existing?.id ?? run.id
@@ -471,6 +472,27 @@ export class Scheduler {
     }
   }
 
+  changeConfig(expected: number, depth: unknown, restore: number | undefined, note: string, author: string): Promise<ConfigVersion> {
+    return this.mutate(async () => {
+      const current = await this.store.activeConfig()
+      if (current.revision !== expected) throw new ReviewStateError(409, '配置已更新，请重新核对差异后提交')
+      const reason = sanitize(note.trim()).text
+      if (!reason || reason.length > 2000) throw new ReviewStateError(400, '请填写 1 至 2000 字的变更理由')
+      if (restore !== undefined) {
+        if (depth !== undefined) throw new ReviewStateError(400, '回滚时只能选择历史版本')
+        const source = (await this.store.configVersions()).find(version => version.revision === restore)
+        if (!source) throw new ReviewStateError(404, '找不到选定的配置版本')
+        depth = source.depth
+      }
+      if (depth !== 'quick' && depth !== 'standard' && depth !== 'deep') throw new ReviewStateError(400, '未知评审档位')
+      if (depth === current.depth) throw new ReviewStateError(400, '所选参数与当前配置相同')
+      const version = { revision: expected + 1, depth, note: reason, author, at: new Date(this.now()).toISOString(),
+        ...(restore === undefined ? {} : { restoredFrom: restore }) } satisfies ConfigVersion
+      if (!await this.store.appendConfig(version, expected)) throw new ReviewStateError(409, '配置已更新，请重新核对差异后提交')
+      return version
+    })
+  }
+
   adjudicate(findingId: string, verdict: Verdict, note: string, actor: { type: ActorType; name: string }): Promise<Finding['status']> {
     return this.mutate(async () => {
       const finding = await this.store.getFinding(findingId)
@@ -483,7 +505,7 @@ export class Scheduler {
         throw new ReviewStateError(403, '该操作需要人工裁决')
       }
       const reason = sanitize(note.trim()).text
-      if (verdict !== 'valid' && !reason) throw new ReviewStateError(400, '请填写理由')
+      if (!reason) throw new ReviewStateError(400, '请填写理由')
       const valid = ['valid', 'false-positive', 'intended', 'unimportant', 'fixed', 'declined']
       if (!valid.includes(verdict)) throw new ReviewStateError(400, '未知裁决')
       if (verdict === 'declined' && !blockingState(finding, await this.store.listVotes(finding.id))) {

@@ -9,7 +9,7 @@ CLI 和 MCP 都连接本机正在运行的 DR 服务。DR 查代码平台、创�
 ```bash
 npm ci
 npm pack
-npm install --prefix "$HOME/review-client" ./dsh-review-0.1.0-s8.0.tgz
+npm install --prefix "$HOME/review-client" ./dsh-review-0.1.0-s9.0.tgz
 export PATH="$HOME/review-client/node_modules/.bin:$PATH"
 dsh-review --version
 ```

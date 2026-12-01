@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs'
 
 import type {
-  CommentSummary, ForgeCapabilities, ForgePort, PullDetail, PullSummary, RepositoryPush,
+  CommentSummary, ForgeCapabilities, ForgePort, PlatformApproval, PullDetail, PullSummary, RepositoryPush,
 } from '../core/ports.ts'
 import type { Finding } from '../core/model.ts'
 import { inlineBody } from '../core/review-comment.ts'
@@ -87,6 +87,16 @@ export class GitCodeForge implements ForgePort {
       .map(toComment)
   }
 
+  async readApproval(repo: string, pr: number, base: string, head: string): Promise<PlatformApproval> {
+    const row = await this.http.get<GitCodePull>(pullPath(repo, pr))
+    if (row.number !== pr || row.head?.sha !== head || row.base?.sha !== base) return { state: 'stale' }
+    if (!Array.isArray(row.assignees)) return { state: 'unavailable' }
+    return { state: 'observed', reviewers: row.assignees.map(person => ({
+      login: person.login ?? person.username ?? '未知用户',
+      decision: person.accept === true ? 'approved' : person.accept === false ? 'pending' : 'unknown',
+    })) }
+  }
+
   async readMergeable(repo: string, pr: number): Promise<{ mergeable: boolean; conflictPassed: boolean }> {
     const row = await this.http.get<GitCodePull>(pullPath(repo, pr))
     return { mergeable: row.mergeable === true, conflictPassed: (row.mergeable_state?.conflict_passed ?? row.conflict_passed) === true }
@@ -125,6 +135,7 @@ export class GitCodeForge implements ForgePort {
 }
 
 interface GitCodePull {
+  assignees?: Array<{ login?: string; username?: string; accept?: boolean | null }>
   number: number
   title?: string
   body?: string

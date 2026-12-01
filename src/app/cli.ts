@@ -35,6 +35,7 @@ type RunnerInput =
   | { sessionHost: ConstructorParameters<typeof DshAgentRunner>[0]; runner?: never }
 
 export function buildDeps(input: RunnerInput & {
+  initialDepth?: Depth
   statePath: string
   gitcodeToken?: string
   tokenConfigPath?: string
@@ -63,7 +64,7 @@ export function buildDeps(input: RunnerInput & {
     ? new GuardedForge(input.forge, writableRepos, 'record', readBasis)
     : input.platform === 'github' ? GuardedForge.gitHub({}, writableRepos, readBasis)
       : GuardedForge.gitCode({ token: input.gitcodeToken, tokenConfigPath: input.tokenConfigPath }, writableRepos, readBasis)
-  const store = new SqliteStore(input.statePath)
+  const store = new SqliteStore(input.statePath, input.initialDepth)
   const runner = input.runner ?? new DshAgentRunner(input.sessionHost, {
     finderPreset: 'dsh-review-finder',
     verifierPreset: 'dsh-review-verifier',
@@ -112,7 +113,7 @@ export async function runOnce(deps: CliDeps, args: RunArgs, repoPath: string): P
     headSha: head,
     repoPath,
     since: args.since,
-    depth: args.depth ?? 'standard',
+    depth: args.depth,
     mode: args.mode ?? 'record',
     round: args.round ?? 1,
     trigger: args.pr !== undefined ? 'manual' : 'cli',

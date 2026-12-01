@@ -1,5 +1,5 @@
 import type { Finding } from '../core/model.ts'
-import type { CommentSummary, ForgeCapabilities, ForgePort, PullDetail, PullSummary } from '../core/ports.ts'
+import type { CommentSummary, ForgeCapabilities, ForgePort, PlatformApproval, PullDetail, PullSummary } from '../core/ports.ts'
 import { inlineBody } from '../core/review-comment.ts'
 import { sanitize } from '../core/sanitize.ts'
 import { commitStatusPath, ForgeHttp, ForgeResponseError, pullPath, repoPath, type ForgeHttpOptions } from './forge-http.ts'
@@ -43,6 +43,21 @@ export class GitHubForge implements ForgePort {
 
   listReplies(repo: string, pr: number, since?: string): Promise<CommentSummary[]> {
     return this.listComments(repo, pr, since)
+  }
+
+  async readApproval(repo: string, pr: number, base: string, head: string): Promise<PlatformApproval> {
+    const reviews = await this.http.pages<{ user?: { login?: string }; state?: string; commit_id?: string }>(
+      pullPath(repo, pr) + '/reviews')
+    const pull = await this.getPull(repo, pr)
+    if (!pull || pull.number !== pr || pull.baseSha !== base || pull.headSha !== head) return { state: 'stale' }
+    const latest = new Map<string, 'approved' | 'changes_requested'>()
+    for (const review of reviews) {
+      const login = review.user?.login
+      if (!login || !['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(review.state ?? '')) continue
+      if (review.commit_id !== head || review.state === 'DISMISSED') latest.delete(login)
+      else latest.set(login, review.state === 'APPROVED' ? 'approved' : 'changes_requested')
+    }
+    return { state: 'observed', reviewers: [...latest].map(([login, decision]) => ({ login, decision })) }
   }
 
   async readMergeable(repo: string, pr: number): Promise<{ mergeable: boolean; conflictPassed: boolean }> {

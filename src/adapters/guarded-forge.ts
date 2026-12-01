@@ -62,6 +62,10 @@ export class GuardedForge implements ForgePort {
     return this.#forge.listComments(repo, pr, since)
   }
 
+  async readApproval(repo: string, pr: number, base: string, head: string) {
+    return await this.#forge.readApproval?.(repo, pr, base, head) ?? { state: 'unavailable' as const }
+  }
+
   readMergeable(repo: string, pr: number) {
     return this.#forge.readMergeable(repo, pr)
   }

@@ -27,13 +27,14 @@ export function authorizedBearer(authorization: string | undefined, token: strin
 }
 
 function matchesVersion(pull: PullDetail | undefined, pr: number, base: string, head: string): pull is PullDetail {
-  return pull?.number === pr && pull.baseSha === base && pull.headSha === head
+  return pull?.number === pr && pull.isOpen !== false && pull.baseSha === base && pull.headSha === head
 }
+
+const denied = (status: number, error: string) => ({ status, body: { allowed: false, error } })
 
 /** 平台提供当前代码和验收依据，评审通过由内部记录推导。 */
 export async function readGate(deps: GateDeps, authorization: string | undefined, query: URLSearchParams) {
-  const { gate, forge, scheduler } = deps
-  const denied = (status: number, error: string) => ({ status, body: { allowed: false, error } })
+  const { gate } = deps
   if (!gate?.token) return denied(404, 'gate_disabled')
   if (!authorizedBearer(authorization, gate.token)) return denied(401, 'unauthorized')
 
@@ -48,6 +49,10 @@ export async function readGate(deps: GateDeps, authorization: string | undefined
   }
   if (!gate.repositories.has(repo)) return denied(403, 'repository_forbidden')
 
+  return currentGate(deps, repo, pr, base, head)
+}
+
+export async function currentGate({ forge, scheduler }: GateDeps, repo: string, pr: number, base: string, head: string) {
   try {
     const before = await forge.getPull(repo, pr)
     if (!matchesVersion(before, pr, base, head)) return denied(409, 'stale_version')

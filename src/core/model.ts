@@ -74,6 +74,15 @@ export type Category = 'correctness' | 'security' | 'conventions' | 'intent' | '
 export type ReviewKind = 'bug' | 'security' | 'integration'
 
 /** 深度档位。MVP 只实现 quick 与 standard，deep 只留配置。 */
+export interface ConfigVersion {
+  revision: number
+  depth: Depth
+  note: string
+  author: string
+  at: string
+  restoredFrom?: number
+}
+
 export type Depth = 'quick' | 'standard' | 'deep'
 
 /** 处置结论，四个按钮。 */

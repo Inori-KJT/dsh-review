@@ -39,6 +39,7 @@ class StubForge implements ForgePort {
 }
 
 interface Ctx {
+  fetch: typeof fetch
   server: StartedServer
   store: SqliteStore
   scheduler: Scheduler
@@ -55,12 +56,19 @@ async function setup(options: { operatorToken?: string; gate?: GateAccess } = {}
   const scheduler = new Scheduler({ store, deps: { vcs, forge, agents }, table: stageTable })
   const server = await startServer({
     store, scheduler, forge,
-    ...options,
+    operatorToken: 'local-panel-fixture', ...options,
     repoPathFor: () => '/tmp/demo',
     port: 0,
   })
   const base = new URL(server.url).origin
   return {
+    // Ordinary operator scenarios use a signed-in browser. Auth tests send their own headers.
+    fetch: (input, init) => {
+      if (Object.hasOwn(options, 'operatorToken')) return fetch(input, init)
+      const headers = new Headers(init?.headers)
+      headers.set('authorization', 'Basic ' + Buffer.from('operator:local-panel-fixture').toString('base64'))
+      return fetch(input, { ...init, headers })
+    },
     server, store, scheduler, base,
     close: async () => { await server.close(); await store.close() },
   }
@@ -73,7 +81,7 @@ async function url(ctx: Ctx, path: string): Promise<string> { return `${ctx.base
 test('健康检查返回 ok', async () => {
   const ctx = await setup()
   try {
-    const response = await fetch(await url(ctx, '/review/api/health'))
+    const response = await ctx.fetch(await url(ctx, '/review/api/health'))
     assert.equal(response.status, 200)
     const body = await response.json() as { ok: boolean }
     assert.equal(body.ok, true)
@@ -83,7 +91,7 @@ test('健康检查返回 ok', async () => {
 test('面板首页返回 HTML，含三个分栏与发起表单', async () => {
   const ctx = await setup()
   try {
-    const response = await fetch(ctx.server.url)
+    const response = await ctx.fetch(ctx.server.url)
     assert.equal(response.status, 200)
     assert.match(response.headers.get('content-type') ?? '', /text\/html/)
     const html = await response.text()
@@ -91,8 +99,8 @@ test('面板首页返回 HTML，含三个分栏与发起表单', async () => {
     assert.match(html, /进行中/)
     assert.match(html, /已完成/)
     assert.match(html, /手动发起评审/)
-    // 每 5 秒整页刷新，不依赖脚本。
-    assert.match(html, /http-equiv="refresh" content="5"/)
+    assert.doesNotMatch(html, /http-equiv="refresh"/)
+    assert.match(html, /刷新列表/)
   } finally { await ctx.close() }
 })
 
@@ -131,7 +139,7 @@ function rawStatus(origin: string, path: string, headers: Record<string, string>
 test('跨源 POST 被拒', async () => {
   const ctx = await setup()
   try {
-    const response = await fetch(await url(ctx, '/review/api/runs'), {
+    const response = await ctx.fetch(await url(ctx, '/review/api/runs'), {
       method: 'POST',
       headers: { 'content-type': 'application/json', origin: 'http://evil.example.com' },
       body: JSON.stringify({ repo: REPO, pr: 7 }),
@@ -163,12 +171,12 @@ test('门禁凭据无法冒充操作员读取面板或裁决', async () => {
     assert.match(forbidden.headers.get('www-authenticate') ?? '', /^Basic/)
     assert.equal((await send('Basic ' + Buffer.from(`operator:${gateToken}`).toString('base64'))).status, 401)
     assert.deepEqual(await ctx.store.listFeedback(finding.id), [])
-    assert.equal((await fetch(ctx.server.url)).status, 401)
-    assert.equal((await fetch(ctx.server.url, { headers: { authorization: auth } })).status, 200)
-    assert.equal((await fetch(`${ctx.base}/review/api/health`)).status, 200)
+    assert.equal((await ctx.fetch(ctx.server.url)).status, 401)
+    assert.equal((await ctx.fetch(ctx.server.url, { headers: { authorization: auth } })).status, 200)
+    assert.equal((await ctx.fetch(`${ctx.base}/review/api/health`)).status, 200)
     const gateUrl = `${ctx.base}/review/api/gate?${gateQuery}`
-    assert.equal((await fetch(gateUrl, { headers: { authorization: auth } })).status, 401)
-    assert.equal((await fetch(gateUrl, { headers: { authorization: `Bearer ${gateToken}` } })).status, 409)
+    assert.equal((await ctx.fetch(gateUrl, { headers: { authorization: auth } })).status, 401)
+    assert.equal((await ctx.fetch(gateUrl, { headers: { authorization: `Bearer ${gateToken}` } })).status, 409)
     const adjudicated = await send(auth)
     assert.equal(adjudicated.status, 200)
     assert.equal((await ctx.store.listFeedback(finding.id))[0]?.actorType, 'human')
@@ -180,7 +188,7 @@ test('门禁凭据无法冒充操作员读取面板或裁决', async () => {
 test('发起评审后能看到该运行', async () => {
   const ctx = await setup()
   try {
-    const created = await fetch(await url(ctx, '/review/api/runs'), {
+    const created = await ctx.fetch(await url(ctx, '/review/api/runs'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ repo: REPO, pr: 7, depth: 'quick' }),
@@ -189,11 +197,11 @@ test('发起评审后能看到该运行', async () => {
     const result = await created.json() as { runId: string; reused: boolean }
     assert.ok(result.runId)
 
-    const list = await fetch(await url(ctx, '/review/api/runs'))
+    const list = await ctx.fetch(await url(ctx, '/review/api/runs'))
     const summary = await list.json() as { waiting: number; running: number; finished: number }
     assert.equal(summary.waiting + summary.running + summary.finished, 1)
 
-    const detail = await fetch(await url(ctx, `/review/api/runs/${result.runId}`))
+    const detail = await ctx.fetch(await url(ctx, `/review/api/runs/${result.runId}`))
     assert.equal(detail.status, 200)
     const body = await detail.json() as { run: { repo: string; pr: number } }
     assert.equal(body.run.repo, REPO)
@@ -205,7 +213,7 @@ test('找不到 PR 时返回 500 并说明原因', async () => {
   const ctx = await setup()
   try {
     // 让 stub 返回 undefined，模拟 PR 不存在。
-    const created = await fetch(await url(ctx, '/review/api/runs'), {
+    const created = await ctx.fetch(await url(ctx, '/review/api/runs'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ pr: 0 }),
@@ -217,7 +225,7 @@ test('找不到 PR 时返回 500 并说明原因', async () => {
 test('详情页渲染阶段导轨与发现表', async () => {
   const ctx = await setup()
   try {
-    const created = await fetch(await url(ctx, '/review/api/runs'), {
+    const created = await ctx.fetch(await url(ctx, '/review/api/runs'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ repo: REPO, pr: 7, depth: 'quick' }),
@@ -231,7 +239,7 @@ test('详情页渲染阶段导轨与发现表', async () => {
       await new Promise(resolveWait => setTimeout(resolveWait, 20))
     }
 
-    const page = await fetch(await url(ctx, `/review/ui/run?id=${encodeURIComponent(runId)}`))
+    const page = await ctx.fetch(await url(ctx, `/review/ui/run?id=${encodeURIComponent(runId)}`))
     assert.equal(page.status, 200)
     const html = await page.text()
     assert.match(html, /阶段导轨/)
@@ -245,7 +253,7 @@ test('详情页渲染阶段导轨与发现表', async () => {
 test('四个处置按钮写入反馈并联动状态', async () => {
   const ctx = await setup()
   try {
-    const created = await fetch(await url(ctx, '/review/api/runs'), {
+    const created = await ctx.fetch(await url(ctx, '/review/api/runs'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ repo: REPO, pr: 7, depth: 'quick' }),
@@ -260,7 +268,7 @@ test('四个处置按钮写入反馈并联动状态', async () => {
     assert.ok(findings.length > 0, '应当有发现落库')
     const id = findings[0].id
 
-    const feedback = await fetch(await url(ctx, `/review/api/findings/${encodeURIComponent(id)}/feedback`), {
+    const feedback = await ctx.fetch(await url(ctx, `/review/api/findings/${encodeURIComponent(id)}/feedback`), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ verdict: 'false-positive', note: '有调用侧保证' }),
@@ -280,7 +288,7 @@ test('四个处置按钮写入反馈并联动状态', async () => {
 test('非法 verdict 被拒', async () => {
   const ctx = await setup()
   try {
-    const response = await fetch(await url(ctx, '/review/api/findings/x/feedback'), {
+    const response = await ctx.fetch(await url(ctx, '/review/api/findings/x/feedback'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ verdict: 'whatever' }),
@@ -292,7 +300,7 @@ test('非法 verdict 被拒', async () => {
 test('放行要求理由并记录裁决', async () => {
   const ctx = await setup()
   try {
-    const created = await fetch(await url(ctx, '/review/api/runs'), {
+    const created = await ctx.fetch(await url(ctx, '/review/api/runs'), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ repo: REPO, pr: 7, depth: 'quick' }),
@@ -305,7 +313,7 @@ test('放行要求理由并记录裁决', async () => {
     const id = (await ctx.store.listFindings(runId))[0].id
     await ctx.store.updateFindingStatus(id, 'held')
 
-    const released = await fetch(await url(ctx, `/review/api/findings/${encodeURIComponent(id)}/release`), { method: 'POST', body: JSON.stringify({ note: '人工确认预期行为' }) })
+    const released = await ctx.fetch(await url(ctx, `/review/api/findings/${encodeURIComponent(id)}/release`), { method: 'POST', body: JSON.stringify({ note: '人工确认预期行为' }) })
     assert.equal(released.status, 200)
     const after = (await ctx.store.listFindings(runId)).find(finding => finding.id === id)
     assert.equal(after?.status, 'dismissed')
@@ -318,7 +326,7 @@ test('取消接口改变已排队运行状态', async () => {
     const { runId } = await ctx.scheduler.submit({
       repo: REPO, pr: 7, repoPath: '/tmp/demo', baseSha: BASE, headSha: HEAD,
     })
-    const cancelled = await fetch(await url(ctx, `/review/api/runs/${encodeURIComponent(runId)}/cancel`), { method: 'POST' })
+    const cancelled = await ctx.fetch(await url(ctx, `/review/api/runs/${encodeURIComponent(runId)}/cancel`), { method: 'POST' })
     assert.equal(cancelled.status, 200)
     const run = await ctx.store.getRun(runId)
     assert.equal(run?.status, 'cancelled')
@@ -328,7 +336,7 @@ test('取消接口改变已排队运行状态', async () => {
 test('未知路由返回 404 并回显路径', async () => {
   const ctx = await setup()
   try {
-    const response = await fetch(await url(ctx, '/review/api/nope'))
+    const response = await ctx.fetch(await url(ctx, '/review/api/nope'))
     assert.equal(response.status, 404)
     const body = await response.json() as { error: string }
     assert.match(body.error, /nope/)
@@ -341,15 +349,107 @@ test('面板人工复审为同一版本创建新尝试，旧尝试不再接受�
     const created = await ctx.scheduler.submit({ repo: REPO, pr: 7, repoPath: '/tmp/demo', baseSha: BASE, headSha: HEAD })
     await ctx.scheduler.start(created.runId)
     const endpoint = await url(ctx, `/review/api/runs/${created.runId}/rerun`)
-    const response = await fetch(endpoint, { method: 'POST' })
+    const response = await ctx.fetch(endpoint, { method: 'POST' })
     assert.equal(response.status, 200)
     const { runId } = await response.json() as { runId: string }
     const current = await ctx.store.getRun(runId)
     assert.equal(current?.recordId, created.runId)
     assert.equal(current?.attempt, 2)
     assert.equal((await ctx.store.getRun(created.runId))?.supersededBy, runId)
-    assert.equal((await fetch(endpoint, { method: 'POST' })).status, 409)
+    assert.equal((await ctx.fetch(endpoint, { method: 'POST' })).status, 409)
   } finally {
     await ctx.close()
   }
+})
+
+test('S9 配置发布与回滚各创建新版本，手动重审按对应档位实际运行', async () => {
+  const ctx = await setup({ operatorToken: 'operator-test' })
+  const headers = { authorization: 'Basic ' + Buffer.from('operator:operator-test').toString('base64'),
+    'content-type': 'application/json' }
+  const config = ctx.base + '/review/api/config'
+  const post = (path: string, body: object) => fetch(path, { method: 'POST', headers, body: JSON.stringify(body) })
+  try {
+    assert.equal((await ctx.fetch(config)).status, 401)
+    const initial = await ctx.fetch(config, { headers })
+    assert.equal(initial.status, 200)
+    const { versions: [first] } = await initial.json() as { versions: { depth: string; revision: number }[] }
+    assert.equal(first.depth, 'standard')
+    const change = { expected: first.revision, depth: 'quick', note: '仅验证正确性边界' }
+    const writes = await Promise.all([post(config, change), post(config, change)])
+    assert.deepEqual(writes.map(r => r.status).sort(), [200, 409])
+    const { revision } = await writes.find(r => r.status === 200)!.json() as { revision: number }
+    const { runId } = await (await post(ctx.base + '/review/api/runs', { repo: REPO, pr: 7 })).json() as { runId: string }
+    async function finished(id: string) {
+      for (let attempt = 0; attempt < 150; attempt++) {
+        const run = await ctx.store.getRun(id)
+        if (run?.status === 'done') return run
+        await new Promise(resolve => setTimeout(resolve, 10))
+      }
+      throw new Error('运行未完成')
+    }
+    const fast = await finished(runId)
+    assert.equal(fast.depth, 'quick')
+    assert.equal(fast.configRevision, revision)
+    assert.equal((await ctx.store.listStages(runId)).some(s => s.stage === 'gate'), false)
+    const [finding] = await ctx.store.listFindings(fast.id)
+    const feedback = ctx.base + '/review/api/findings/' + encodeURIComponent(finding.id) + '/feedback'
+    assert.equal((await post(feedback, { verdict: 'valid', note: ' ' })).status, 400)
+    assert.equal((await post(feedback, { verdict: 'valid', note: '边界条件成立' })).status, 200)
+    const html = await (await ctx.fetch(ctx.base + '/review/ui/run?id=' + fast.id, { headers })).text()
+    assert.match(html, /边界条件成立/)
+    assert.match(html, /平台审查/)
+    assert.doesNotMatch(html, /http-equiv="refresh"/)
+    const rollback = await post(config, { expected: revision, restore: first.revision, note: '恢复双席复核' })
+    assert.equal(rollback.status, 200)
+    const restored = await rollback.json() as { revision: number }
+    assert.ok(restored.revision > revision)
+    assert.equal((await (await post(ctx.base + '/review/api/runs', { repo: REPO, pr: 7 })).json() as { runId: string }).runId, runId)
+    const rerun = await (await post(ctx.base + '/review/api/runs/' + runId + '/rerun', {})).json() as { runId: string }
+    const standard = await finished(rerun.runId)
+    assert.equal(standard.depth, 'standard')
+    assert.equal(standard.configRevision, restored.revision)
+    assert.ok((await ctx.store.listStages(standard.id)).some(s => s.stage === 'gate'))
+  } finally { await ctx.close() }
+})
+
+test('S9 未配置操作员时本机面板也不能修改运行和裁决', async () => {
+  const ctx = await setup({ operatorToken: '' })
+  try {
+    assert.equal((await fetch(ctx.server.url)).status, 200)
+    assert.equal((await fetch(ctx.base + '/review/api/runs', { method: 'POST',
+      body: JSON.stringify({ repo: REPO, pr: 7 }) })).status, 403)
+    assert.match(await (await fetch(ctx.server.url)).text(), /只读/)
+  } finally { await ctx.close() }
+})
+
+test('S9 旧库首次建快照避开历史编号，重启保留已批准配置与回滚来源', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { rmSync } = await import('node:fs')
+  const { newRun } = await import('../src/core/run.ts')
+  const directory = mkdtempSync(join(tmpdir(),'s9-legacy-'))
+  const path = join(directory,'state.sqlite')
+  let store = new SqliteStore(path)
+  try {
+    const legacy = newRun({id:'old', target:{kind:'pr',repo:REPO,pr:7}, repo:REPO,pr:7,
+      baseSha:BASE,headSha:HEAD,repoPath:directory,depth:'deep',mode:'record',configRevision:8})
+    await store.insertRun(legacy.run)
+    await store.close()
+    const db = new DatabaseSync(path)
+    db.exec('DELETE FROM config_versions')
+    db.close()
+    store = new SqliteStore(path, 'quick')
+    const first = await store.activeConfig()
+    assert.equal(first.revision,9)
+    assert.equal(first.depth,'quick')
+    assert.equal((await store.getRun('old'))?.depth,'deep')
+    const scheduler = new Scheduler({ store, table:stageTable,
+      deps:{ forge:new StubForge(), vcs:new FakeVcs({ diff:sampleDiff() }), agents:new FakeAgentRunner() } })
+    const second = await scheduler.changeConfig(9,'standard',undefined,'增加核实席位','operator')
+    const third = await scheduler.changeConfig(second.revision,undefined,9,'恢复','operator')
+    await store.close()
+    store = new SqliteStore(path, 'deep')
+    assert.deepEqual(await store.activeConfig(),third)
+    assert.deepEqual((await store.configVersions()).map(v => v.revision), [11,10,9])
+    assert.equal(third.restoredFrom,9)
+  } finally { await store.close(); rmSync(directory,{recursive:true,force:true}) }
 })

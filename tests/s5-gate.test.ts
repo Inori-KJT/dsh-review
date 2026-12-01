@@ -202,3 +202,10 @@ test('通过真实 HTTP 和 Git 回放验证新提交不会借用旧绿灯', asy
     rmSync(repoPath, { recursive: true, force: true })
   }
 })
+
+test('S9 关闭的 PR 在版本未变时也不能显示当前放行', async () => {
+  const pull = { ...version(), isOpen: false }
+  const result = await readGate({ gate, forge: { getPull: async () => pull },
+    scheduler: { gateConclusion: async () => ({ conclusion: 'pass' }) } }, authorization, query())
+  assert.equal(result.body.allowed, false)
+})

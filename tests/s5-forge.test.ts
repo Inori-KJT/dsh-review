@@ -165,3 +165,21 @@ test('评审中目标版本变化时保留本地发现并暂停发布', async ()
   assert.match(result.notes.join('\n'), /等待重审/)
   assert.equal(posted.length, 0)
 })
+
+test('S9 平台审批只读，GitHub 只展示当前提交有效意见，GitCode 缺字段时明确未知', async () => {
+  const fetchImpl: typeof fetch = async (input, options) => {
+    assert.equal(options?.method, 'GET')
+    return new URL(String(input)).pathname.endsWith('/reviews') ? Response.json([
+      { user:{login:'alice'}, state:'APPROVED', commit_id:headSha },
+      { user:{login:'alice'}, state:'DISMISSED', commit_id:headSha },
+      { user:{login:'bob'}, state:'APPROVED', commit_id:'old' },
+      { user:{login:'eve'}, state:'CHANGES_REQUESTED', commit_id:headSha },
+    ]) : Response.json(pull)
+  }
+  const github = GuardedForge.gitHub({token:'fixture', fetchImpl})
+  assert.deepEqual(await github.readApproval(repo, pr, baseSha, headSha),
+    {state:'observed',reviewers:[{login:'eve',decision:'changes_requested'}]})
+  assert.equal((await github.readApproval(repo, pr, baseSha, 'old')).state,'stale')
+  const gitcode = GuardedForge.gitCode({token:'fixture', fetchImpl})
+  assert.equal((await gitcode.readApproval(repo, pr, baseSha, headSha)).state,'unavailable')
+})

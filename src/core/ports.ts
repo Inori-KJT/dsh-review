@@ -5,7 +5,7 @@
  * 后续阶段的接口在这里先声明出来，只写类型不写实现。
  */
 import type {
-  Category, CodeLocation, Depth, Feedback, Finding, ReviewKind, Run, RunEvent, RunStatus,
+  Category, CodeLocation, ConfigVersion, Depth, Feedback, Finding, ReviewKind, Run, RunEvent, RunStatus,
   RunTarget, Severity, StageExec, Vote,
 } from './model.ts'
 import type { FingerprintInput } from './fingerprint.ts'
@@ -21,7 +21,13 @@ export interface ForgeCapabilities {
 }
 
 /** 代码托管平台。能力需要在目标仓库配置后验证。 */
+export interface PlatformApproval {
+  state: 'observed' | 'stale' | 'unavailable'
+  reviewers?: Array<{ login: string; decision: 'approved' | 'changes_requested' | 'pending' | 'unknown' }>
+}
+
 export interface ForgePort {
+  readApproval?(repo: string, pr: number, base: string, head: string): Promise<PlatformApproval>
   readonly capabilities?: Readonly<ForgeCapabilities>
   /** 发评审评论的凭据身份，用来在重试时核对已有评论作者。 */
   publicationLogin?(): Promise<string>
@@ -136,6 +142,9 @@ export type PriorFindingState = 'open' | 'false-positive' | 'intended' | 'unimpo
  * 由它写库并记事件。这条规定让"运行状态只有一个写入者"可被验证。
  */
 export interface StorePort {
+  activeConfig(): Promise<ConfigVersion>
+  configVersions(): Promise<ConfigVersion[]>
+  appendConfig(version: ConfigVersion, expected: number): Promise<boolean>
   insertRun(run: Run): Promise<void>
   getRun(runId: string): Promise<Run | undefined>
   findRunByVersion(repo: string, pr: number, base: string, head: string): Promise<Run | undefined>
@@ -143,7 +152,7 @@ export interface StorePort {
   /** 原子保存新记录、旧记录替换关系及需要继续处理的发现。 */
   recordReview(run: Run, findings: readonly Finding[], supersedes?: string): Promise<void>
   updateRun(run: Run): Promise<void>
-  listRuns(filter?: { statuses?: RunStatus[]; limit?: number }): Promise<Run[]>
+  listRuns(filter?: { statuses?: RunStatus[]; limit?: number; offset?: number; repo?: string; pr?: number }): Promise<Run[]>
   /** 熔断用：该 PR 近 24 小时起了几次运行。 */
   runsInLast24h(repo: string, pr: number, now: number): Promise<number>
 
